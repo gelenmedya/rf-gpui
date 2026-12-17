@@ -233,6 +233,19 @@ pub static SMOOTH_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub static KEEP_ACTIVE_LOOK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// While set, the pointer over the app's windows is Windows' busy one (`IDC_WAIT`), the one File
+/// Explorer shows while it builds a right-click menu: `apply_cursor` shows it instead of the
+/// cursor style, until `set_busy_cursor(false)`.
+pub static BUSY_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the busy pointer on or off at once, not only at the next mouse move. Turned off, the arrow
+/// shows until the next `WM_SETCURSOR` gives the cursor style back.
+pub fn set_busy_cursor(on: bool) {
+    BUSY_CURSOR.store(on, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: Both names are predefined system cursors. Windows owns the shared handle.
+    unsafe { SetCursor(LoadCursorW(None, if on { IDC_WAIT } else { IDC_ARROW }).ok()) };
+}
+
 /// A swipe's scroll running out: where the finger came down, and when the last step was made.
 struct TouchFling {
     fling: crate::touch_pan::Fling,
@@ -557,6 +570,11 @@ impl WindowsWindowInner {
             if self.state.resizing_cursor.get() || !IsWindowEnabled(self.hwnd).as_bool() {
                 return false;
             }
+            let cursor = if BUSY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
+                LoadCursorW(None, IDC_WAIT).ok()
+            } else {
+                cursor
+            };
             SetCursor(cursor);
         }
         true
