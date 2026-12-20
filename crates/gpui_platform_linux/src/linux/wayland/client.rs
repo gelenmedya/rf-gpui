@@ -1491,6 +1491,7 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let has_files = crate::linux::clipboard_files::paths_of(&item).is_some();
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1500,6 +1501,12 @@ impl WaylandConnection {
             };
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+            // Files go out in the formats file managers read, before their paths as text.
+            if has_files {
+                data_source.offer(crate::linux::clipboard_files::URI_LIST_MIME_TYPE.to_string());
+                data_source
+                    .offer(crate::linux::clipboard_files::GNOME_COPIED_FILES_MIME_TYPE.to_string());
+            }
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }

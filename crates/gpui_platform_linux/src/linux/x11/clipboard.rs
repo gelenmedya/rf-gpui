@@ -78,7 +78,9 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        // Files, as file managers exchange them (see `clipboard_files`)
+        URI_LIST: b"text/uri-list",
+        GNOME_COPIED_FILES: b"x-special/gnome-copied-files",
 
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
@@ -1116,6 +1118,32 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
+    /// Puts files on the clipboard as a URI list, GNOME's list and their paths as text, the formats file managers read.
+    pub(crate) fn set_files(
+        &self,
+        paths: &gpui::ExternalPaths,
+        text: String,
+        selection: ClipboardKind,
+        wait: WaitConfig,
+    ) -> Result<()> {
+        use crate::linux::clipboard_files::{gnome_copied_files, uri_list};
+        let data = vec![
+            ClipboardData {
+                bytes: uri_list(paths).into_bytes(),
+                format: self.inner.atoms.URI_LIST,
+            },
+            ClipboardData {
+                bytes: gnome_copied_files(paths).into_bytes(),
+                format: self.inner.atoms.GNOME_COPIED_FILES,
+            },
+            ClipboardData {
+                bytes: text.into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            },
+        ];
+        self.inner.write(data, selection, wait)
+    }
+
     #[allow(unused)]
     pub(crate) fn set_image(
         &self,
@@ -1144,7 +1172,7 @@ impl Clipboard {
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
     ) -> Result<ClipboardItem> {
-        let text_format_atoms: &[Atom] = &[
+        let text_format_atoms = [
             self.inner.atoms.UTF8_STRING,
             self.inner.atoms.UTF8_MIME_0,
             self.inner.atoms.UTF8_MIME_1,
@@ -1152,9 +1180,34 @@ impl Clipboard {
             self.inner.atoms.TEXT,
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
+        // (a file list first: a file manager's Copy also offers the paths as text)
+        let file_list_atoms = [
+            self.inner.atoms.URI_LIST,
+            self.inner.atoms.GNOME_COPIED_FILES,
+        ];
+        let with_files: Vec<Atom> = file_list_atoms
+            .iter()
+            .chain(&text_format_atoms)
+            .copied()
+            .collect();
 
-        let result = match self.inner.read(selection, preferences, text_format_atoms)? {
+        let result = match self.inner.read(selection, preferences, &with_files)? {
             ReadData::Image(image) => return Ok(image.into()),
+            ReadData::Text(data) if file_list_atoms.contains(&data.format) => {
+                if let Some(item) = crate::linux::clipboard_files::item_from_list(
+                    &String::from_utf8_lossy(&data.bytes),
+                ) {
+                    return Ok(item);
+                }
+                // (a list with no local file, a web address: the text the program offers beside it)
+                match self
+                    .inner
+                    .read(selection, preferences, &text_format_atoms)?
+                {
+                    ReadData::Image(image) => return Ok(image.into()),
+                    ReadData::Text(data) => data,
+                }
+            }
             ReadData::Text(data) => data,
         };
 

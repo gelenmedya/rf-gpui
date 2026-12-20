@@ -97,6 +97,22 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
+    /// Files another program copied (a file manager's Copy), as their paths and as text; `None` when it offers no list of local
+    /// files.
+    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
+        use crate::linux::clipboard_files::{
+            GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE, item_from_list,
+        };
+        [URI_LIST_MIME_TYPE, GNOME_COPIED_FILES_MIME_TYPE]
+            .into_iter()
+            .filter(|mime_type| self.has_mime_type(mime_type))
+            .find_map(|mime_type| {
+                item_from_list(&String::from_utf8_lossy(
+                    &self.read_bytes(connection, mime_type)?,
+                ))
+            })
+    }
+
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
         let mime_type = self.mime_types.iter().find(|&mime_type| {
             ALLOWED_TEXT_MIME_TYPES
@@ -184,9 +200,14 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
+        // (files are answered in the format asked for: a file list, GNOME's list or their paths as text)
+        if let Some(bytes) = self
+            .contents
+            .as_ref()
+            .and_then(|contents| crate::linux::clipboard_files::bytes_for(contents, &mime_type))
+        {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -219,7 +240,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_files(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());

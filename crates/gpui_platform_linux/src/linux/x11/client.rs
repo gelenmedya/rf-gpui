@@ -1871,13 +1871,24 @@ impl X11Client {
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
+        let written = match crate::linux::clipboard_files::paths_of(&item) {
+            Some(paths) => state.clipboard.set_files(
+                paths,
+                String::from_utf8(
+                    crate::linux::clipboard_files::bytes_for(&item, "UTF8_STRING")
+                        .unwrap_or_default(),
+                )
+                .unwrap_or_default(),
+                clipboard::ClipboardKind::Clipboard,
+                clipboard::WaitConfig::None,
+            ),
+            None => state.clipboard.set_text(
                 std::borrow::Cow::Owned(item.text().unwrap_or_default()),
                 clipboard::ClipboardKind::Clipboard,
                 clipboard::WaitConfig::None,
-            )
+            ),
+        };
+        written
             .context("X11: Failed to write to clipboard (clipboard)")
             .log_with_level(log::Level::Debug);
         state.clipboard_item.replace(item);

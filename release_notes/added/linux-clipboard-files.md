@@ -1,0 +1,1 @@
+gpui_platform_linux: Files on the clipboard (`ClipboardEntry::ExternalPaths`) are offered to other programs as `text/uri-list` and `x-special/gnome-copied-files` on Wayland and X11, and files copied in another program are read back as `ExternalPaths`, as on macOS.
