@@ -68,6 +68,7 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    external_drag_start: crate::ExternalDragStart,
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -215,6 +216,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            external_drag_start: crate::ExternalDragStart::OnLeavingWindow,
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
     }
@@ -513,6 +515,12 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+
+    /// When this window hands a drag to the platform, as a backend would answer it.
+    #[cfg(test)]
+    pub(crate) fn set_external_drag_start(&self, start: crate::ExternalDragStart) {
+        self.0.lock().external_drag_start = start;
     }
 }
 
@@ -996,8 +1004,8 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn can_start_external_drag(&self) -> bool {
-        true
+    fn external_drag_start(&self) -> crate::ExternalDragStart {
+        self.0.lock().external_drag_start
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
