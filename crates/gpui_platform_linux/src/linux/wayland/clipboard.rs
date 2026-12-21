@@ -73,7 +73,7 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
-    fn has_mime_type(&self, mime_type: &str) -> bool {
+    pub(super) fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
@@ -170,6 +170,10 @@ impl Clipboard {
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
         self.current_offer = data_offer;
+    }
+
+    pub(super) fn offer(&self) -> Option<&DataOffer<WlDataOffer>> {
+        self.current_offer.as_ref()
     }
 
     pub(super) fn set_primary_offer(

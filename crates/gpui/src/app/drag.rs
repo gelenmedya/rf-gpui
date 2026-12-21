@@ -65,8 +65,8 @@ impl App {
     /// threshold, a rubber-band selection beside it) and so cannot hand the gesture to `on_drag`.
     ///
     /// `view` renders the dragged value, `cursor_offset` from the pointer; `external_payload` is
-    /// offered to the platform if the drag leaves the window, as `external_drag_payload` is. The
-    /// drag then goes like one an element started: `on_drag_move` and `on_drop` listeners for `T`
+    /// offered to the platform when it takes the drag (see [`crate::ExternalDragStart`]), as
+    /// `external_drag_payload` is. The drag then goes like one an element started: `on_drag_move` and `on_drop` listeners for `T`
     /// see it, and the next mouse up drops it. Returns false, starting nothing, while another drag
     /// is active.
     pub fn start_drag<T: 'static, W: Render>(
@@ -242,6 +242,30 @@ impl App {
         ) {
             PlatformDragState::Suspended(drag) => Some(drag),
             PlatformDragState::RestoredInSourceWindow => None,
+        }
+    }
+
+    /// Takes back a drag handed to the platform from `window_id` that the platform never
+    /// reported over any window, so that a release in that window drops it.
+    pub(crate) fn reclaim_platform_drag(&mut self, window_id: WindowId) {
+        if self.has_active_drag() {
+            return;
+        }
+        let Some(platform_drag) = self
+            .drag
+            .platform
+            .take_if(|drag| drag.source_window == window_id)
+        else {
+            return;
+        };
+        match platform_drag.state {
+            PlatformDragState::Suspended(drag) => self.drag.active = Some(drag),
+            state @ PlatformDragState::RestoredInSourceWindow => {
+                self.drag.platform = Some(PlatformDrag {
+                    source_window: platform_drag.source_window,
+                    state,
+                });
+            }
         }
     }
 
