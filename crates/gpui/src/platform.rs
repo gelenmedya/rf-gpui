@@ -1362,6 +1362,17 @@ pub enum DrawOutcome {
     Deferred,
 }
 
+/// What a window drag (see [`crate::Window::start_window_drag`]) does over a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowDragEvent {
+    /// The pointer entered the window or moved in it, holding the dragged window.
+    Moved(Point<Pixels>),
+    /// The pointer left the window.
+    Left,
+    /// The button came up over the window.
+    Dropped(Point<Pixels>),
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: Shared
@@ -1494,6 +1505,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
+    /// Starts a drag that can carry one of the application's windows along with the pointer. `on_end` runs when the button is up.
+    fn start_window_drag(&self, _on_end: Box<dyn FnOnce()>) -> bool {
+        false
+    }
+    /// Hangs this window on the running window drag, `offset` being where in the window the pointer holds it.
+    fn attach_to_window_drag(&self, _offset: Point<Pixels>) -> bool {
+        false
+    }
+    /// Where the running window drag is over this window.
+    fn on_window_drag(&self, _callback: Box<dyn FnMut(WindowDragEvent)>) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
     fn play_system_bell(&self) {}

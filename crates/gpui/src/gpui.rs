@@ -258,6 +258,7 @@ pub use platform::PlatformHeadlessRenderer;
 pub use platform::ThreadedDispatcher;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use platform::VisualTestPlatform;
+pub use platform::WindowDragEvent;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]

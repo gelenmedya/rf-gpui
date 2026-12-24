@@ -62,6 +62,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    window_drag: Option<Box<dyn FnMut(gpui::WindowDragEvent)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -920,6 +921,17 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
+    }
+
+    pub(crate) fn window_drag_event(&self, event: gpui::WindowDragEvent) {
+        let callback = self.callbacks.borrow_mut().window_drag.take();
+        if let Some(mut callback) = callback {
+            callback(event);
+            self.callbacks
+                .borrow_mut()
+                .window_drag
+                .get_or_insert(callback);
+        }
     }
 
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
@@ -2130,6 +2142,23 @@ impl PlatformWindow for WaylandWindow {
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let state = self.borrow();
         state.client.start_external_drag(&state.surface, payload)
+    }
+
+    fn start_window_drag(&self, on_end: Box<dyn FnOnce()>) -> bool {
+        let state = self.borrow();
+        state.client.start_window_drag(&state.surface, on_end)
+    }
+
+    fn attach_to_window_drag(&self, offset: Point<Pixels>) -> bool {
+        let state = self.borrow();
+        let Some(toplevel) = state.surface_state.toplevel() else {
+            return false;
+        };
+        state.client.attach_to_window_drag(toplevel, offset)
+    }
+
+    fn on_window_drag(&self, callback: Box<dyn FnMut(gpui::WindowDragEvent)>) {
+        self.0.callbacks.borrow_mut().window_drag = Some(callback);
     }
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
