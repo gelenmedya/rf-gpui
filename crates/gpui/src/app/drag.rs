@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty, Entity,
     ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
 };
 use std::{any::Any, mem, sync::Arc};
@@ -58,6 +58,37 @@ impl App {
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {
         self.drag.active.is_some()
+    }
+
+    /// Starts a drag of `value` from code, as an element's `on_drag` does once the pointer has moved
+    /// far enough with the left button down. For a view that tells a drag apart by itself (its own
+    /// threshold, a rubber-band selection beside it) and so cannot hand the gesture to `on_drag`.
+    ///
+    /// `view` renders the dragged value, `cursor_offset` from the pointer; `external_payload` is
+    /// offered to the platform when it takes the drag (see [`crate::ExternalDragStart`]), as
+    /// `external_drag_payload` is. The drag then goes like one an element started: `on_drag_move` and `on_drop` listeners for `T`
+    /// see it, and the next mouse up drops it. Returns false, starting nothing, while another drag
+    /// is active.
+    pub fn start_drag<T: 'static, W: Render>(
+        &mut self,
+        window: &mut Window,
+        value: T,
+        view: Entity<W>,
+        cursor_offset: Point<Pixels>,
+        external_payload: Option<ExternalDragPayloadSource>,
+    ) -> bool {
+        if self.has_active_drag() {
+            return false;
+        }
+        self.start_local_drag(AnyDrag {
+            view: view.into(),
+            value: Arc::new(value),
+            cursor_offset,
+            cursor_style: None,
+            external_payload_source: external_payload,
+        });
+        window.refresh();
+        true
     }
 
     /// Gets the cursor style of the currently active drag operation.
@@ -211,6 +242,30 @@ impl App {
         ) {
             PlatformDragState::Suspended(drag) => Some(drag),
             PlatformDragState::RestoredInSourceWindow => None,
+        }
+    }
+
+    /// Takes back a drag handed to the platform from `window_id` that the platform never
+    /// reported over any window, so that a release in that window drops it.
+    pub(crate) fn reclaim_platform_drag(&mut self, window_id: WindowId) {
+        if self.has_active_drag() {
+            return;
+        }
+        let Some(platform_drag) = self
+            .drag
+            .platform
+            .take_if(|drag| drag.source_window == window_id)
+        else {
+            return;
+        };
+        match platform_drag.state {
+            PlatformDragState::Suspended(drag) => self.drag.active = Some(drag),
+            state @ PlatformDragState::RestoredInSourceWindow => {
+                self.drag.platform = Some(PlatformDrag {
+                    source_window: platform_drag.source_window,
+                    state,
+                });
+            }
         }
     }
 

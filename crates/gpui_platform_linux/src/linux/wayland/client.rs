@@ -95,7 +95,7 @@ use crate::linux::{
     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, ReceiveData, TEXT_MIME_TYPES},
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -527,6 +527,34 @@ where
     }
 }
 
+fn offer_has_mime_type<T: ReceiveData>(
+    offers: &[DataOffer<T>],
+    is_offer: impl Fn(&T) -> bool,
+    mime_type: &str,
+) -> bool {
+    offers
+        .iter()
+        .any(|offer| is_offer(&offer.inner) && offer.has_mime_type(mime_type))
+}
+
+/// Which of `offers` (oldest first, the last one just announced) to give up when there are more
+/// than a clipboard and a drag can use: one that is neither, else the selection's, which the new
+/// offer is then about to replace.
+fn data_offer_to_evict<Id: PartialEq>(
+    offers: &[Id],
+    selection: Option<&Id>,
+    drag: Option<&Id>,
+) -> Option<usize> {
+    let (_, older) = offers.split_last()?;
+    if older.len() < 2 {
+        return None;
+    }
+    older
+        .iter()
+        .position(|offer| Some(offer) != selection && Some(offer) != drag)
+        .or_else(|| older.iter().position(|offer| Some(offer) != drag))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
     Clipboard,
@@ -536,6 +564,11 @@ pub(crate) enum DataSourceKind {
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
+    /// Given to our own windows when the drag passes over them, without the pipe read.
+    paths: gpui::ExternalPaths,
+    /// The pointer's last position in `window` before the compositor took it, for the drag's
+    /// first enter: Hyprland reports that enter at the middle of the surface.
+    start_position: Option<Point<Pixels>>,
     window: WaylandWindowStatePtr,
 }
 
@@ -714,12 +747,22 @@ impl WaylandClientStatePtr {
         let source =
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
+        // Tells this drag's offer from another application's when it enters a window of ours.
+        source.offer(state.clipboard.self_mime());
         source.set_actions(DndAction::Copy | DndAction::Move);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
+            paths: gpui::ExternalPaths(
+                paths
+                    .entries()
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect(),
+            ),
+            start_position: state.mouse_location,
             window,
         });
         true
@@ -2512,6 +2555,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                let last_location = state.mouse_location;
+                if let Some(external_drag) = state
+                    .external_drag
+                    .as_mut()
+                    .filter(|external_drag| external_drag.start_position.is_some())
+                {
+                    external_drag.start_position = last_location;
+                }
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -2951,10 +3002,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         match event {
             // Clipboard
             wl_data_device::Event::DataOffer { id: data_offer } => {
+                // A drag's offer is destroyed when the drag leaves or drops.
+                state.data_offers.retain(|offer| offer.inner.is_alive());
                 state.data_offers.push(DataOffer::new(data_offer));
-                if state.data_offers.len() > 2 {
-                    // At most we store a clipboard offer and a drag and drop offer.
-                    state.data_offers.remove(0).inner.destroy();
+                // At most we store a clipboard offer and a drag and drop offer.
+                let offers = state
+                    .data_offers
+                    .iter()
+                    .map(|offer| offer.inner.id())
+                    .collect::<Vec<_>>();
+                let selection = state.clipboard.offer().map(|offer| offer.inner.id());
+                let drag = state.drag.data_offer.as_ref().map(|offer| offer.id());
+                if let Some(index) = data_offer_to_evict(&offers, selection.as_ref(), drag.as_ref())
+                {
+                    state.data_offers.remove(index).inner.destroy();
                 }
             }
             wl_data_device::Event::Selection { id: data_offer } => {
@@ -2988,6 +3049,46 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
+
+                    // Reading our own offer back through the pipe would leave the drag without a
+                    // window until the read finished: no preview, and a release meanwhile dropped
+                    // nothing. `external_drag` alone does not make the offer ours: a compositor
+                    // that refused `start_drag` need not say so, and the drag stays recorded.
+                    let self_mime = state.clipboard.self_mime();
+                    let is_own_offer = offer_has_mime_type(
+                        &state.data_offers,
+                        |offer| offer.id() == data_offer.id(),
+                        &self_mime,
+                    );
+                    if let Some((paths, start_position)) = state
+                        .external_drag
+                        .as_mut()
+                        .filter(|_| is_own_offer)
+                        .map(|external_drag| {
+                            (
+                                external_drag.paths.clone(),
+                                external_drag
+                                    .start_position
+                                    .take()
+                                    .filter(|_| external_drag.window.ptr_eq(&drag_window)),
+                            )
+                        })
+                    {
+                        if let Some(start_position) = start_position {
+                            state.drag.position = start_position;
+                        }
+                        let input = state.drag.complete_uri_read(
+                            uri_read_generation,
+                            data_offer,
+                            drag_window,
+                            paths,
+                        );
+                        drop(state);
+                        if let Some((drag_window, input)) = input {
+                            drag_window.handle_input(input);
+                        }
+                        return;
+                    }
 
                     let pipe = Pipe::new().unwrap();
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
@@ -3153,6 +3254,15 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 DataSourceKind::Drag,
                 wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
             ) => {
+                // (a drag that ended before the one now running: it must not end that one)
+                if state
+                    .external_drag
+                    .as_ref()
+                    .is_none_or(|external_drag| &external_drag.source != data_source)
+                {
+                    data_source.destroy();
+                    return;
+                }
                 let Some(external_drag) = state.external_drag.take() else {
                     return;
                 };
@@ -3282,6 +3392,37 @@ mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
     use super::*;
+
+    #[test]
+    fn only_an_offer_with_our_own_type_is_our_drag() {
+        struct Offer(u32);
+        impl ReceiveData for Offer {
+            fn receive_data(&self, _: String, _: BorrowedFd<'_>) {}
+        }
+        let mut ours = DataOffer::new(Offer(1));
+        ours.add_mime_type(FILE_LIST_MIME_TYPE.to_string());
+        ours.add_mime_type("pid/1".to_string());
+        let mut other = DataOffer::new(Offer(2));
+        other.add_mime_type(FILE_LIST_MIME_TYPE.to_string());
+        let offers = [ours, other];
+        assert!(offer_has_mime_type(&offers, |offer| offer.0 == 1, "pid/1"));
+        // Another application's drag while one of ours is still recorded.
+        assert!(!offer_has_mime_type(&offers, |offer| offer.0 == 2, "pid/1"));
+        assert!(!offer_has_mime_type(&offers, |offer| offer.0 == 3, "pid/1"));
+    }
+
+    #[test]
+    fn a_drag_offer_does_not_evict_the_selection() {
+        // The clipboard's and one drag's: nothing to give up.
+        assert_eq!(data_offer_to_evict(&[1, 2], Some(&1), None), None);
+        // A drag whose offer was never taken, then another drag.
+        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&1), None), Some(1));
+        // A replaced selection goes first.
+        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&2), None), Some(0));
+        // A new selection while a drag is over the window: the drag keeps its offer.
+        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&1), Some(&2)), Some(0));
+        assert_eq!(data_offer_to_evict::<u32>(&[], None, None), None);
+    }
 
     #[test]
     fn ascii_ranges_map_one_to_one() {
