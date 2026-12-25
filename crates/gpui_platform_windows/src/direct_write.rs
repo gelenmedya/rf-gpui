@@ -299,6 +299,32 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 }
 
+/// How far the capitals' middle stands below the line's middle, in ems: Segoe UI's own value, so
+/// text in the default interface font stays where its metrics put it.
+const CAPITALS_BELOW_MIDDLE: f32 = 0.064;
+
+/// The ascent and (positive) descent, in ems, a line in this font is placed by.
+///
+/// They add up to the font's own line height, line gap included, but are divided so that capitals
+/// stand at the same height in every font. By the metrics alone they do not: DirectWrite puts the
+/// whole line gap above the baseline, which lowers fonts with a large gap (Hiragino Sans), and
+/// fonts with a deep descent (Meiryo) stand too high. A font without a plausible cap height keeps
+/// its own division, with the line gap split evenly.
+fn line_extents(metrics: &FontMetrics) -> (f32, f32) {
+    let em = metrics.units_per_em as f32;
+    let height = (metrics.ascent - metrics.descent + metrics.line_gap) / em;
+    let cap_height = metrics.cap_height / em;
+    let baseline_below_middle = if (0.4..=1.0).contains(&cap_height) {
+        cap_height / 2. + CAPITALS_BELOW_MIDDLE
+    } else {
+        (metrics.ascent + metrics.descent) / em / 2.
+    };
+    (
+        height / 2. + baseline_below_middle,
+        height / 2. - baseline_below_middle,
+    )
+}
+
 impl DirectWriteState {
     /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
     /// shapes once no font in the fallback chain covers a character.
@@ -838,17 +864,16 @@ impl DirectWriteState {
 
             // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
             // metrics also cover fallback fonts, so typing a character drawn with a taller
-            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
-            // gap above the baseline, so the ascent includes it here too.
+            // fallback font would move the whole line's baseline.
             let (ascent, descent) =
                 font_runs
                     .iter()
                     .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
                         let metrics = self.font_metrics(run.font_id);
-                        let scale = font_size / metrics.units_per_em as f32;
+                        let (run_ascent, run_descent) = line_extents(&metrics);
                         (
-                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
-                            descent.max(scale * -metrics.descent),
+                            ascent.max(font_size * run_ascent),
+                            descent.max(font_size * run_descent),
                         )
                     });
             let mut break_ligatures = true;
@@ -2470,20 +2495,56 @@ fn is_line_separator(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectWriteTextSystem, get_font_names_from_collection,
-        get_typographic_names_from_collection,
+        CAPITALS_BELOW_MIDDLE, DirectWriteTextSystem, get_font_names_from_collection,
+        get_typographic_names_from_collection, line_extents,
     };
     use std::{borrow::Cow, sync::Arc};
 
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::{Context, Result};
     use gpui::{
-        Bounds, DevicePixels, Font, FontFallbacks, FontId, FontRun, FontWeight, GlyphId,
-        PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, point, px,
+        Bounds, DevicePixels, Font, FontFallbacks, FontId, FontMetrics, FontRun, FontWeight,
+        GlyphId, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, point, px,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
+
+    #[test]
+    fn capitals_stand_at_the_same_height_in_every_font() {
+        // Units of 1000 per em, as DirectWrite reports these fonts.
+        let metrics = |ascent, descent, line_gap, cap_height| FontMetrics {
+            units_per_em: 1000,
+            ascent,
+            descent,
+            line_gap,
+            underline_position: 0.,
+            underline_thickness: 0.,
+            cap_height,
+            x_height: 0.,
+            bounding_box: Bounds::default(),
+        };
+        let capitals_below_middle = |metrics: &FontMetrics| {
+            let (ascent, descent) = line_extents(metrics);
+            (ascent - descent - metrics.cap_height / 1000.) / 2.
+        };
+        let segoe_ui = metrics(1079., -251., 0., 700.);
+        let (ascent, descent) = line_extents(&segoe_ui);
+        assert!((ascent - 1.079).abs() < 0.001 && (descent - 0.251).abs() < 0.001);
+
+        let hiragino_sans = metrics(1000., -234., 266., 766.);
+        let meiryo = metrics(1060., -440., 0., 736.);
+        for font in [&segoe_ui, &hiragino_sans, &meiryo] {
+            let (ascent, descent) = line_extents(font);
+            let height = (font.ascent - font.descent + font.line_gap) / 1000.;
+            assert!((ascent + descent - height).abs() < 0.001);
+            assert!((capitals_below_middle(font) - CAPITALS_BELOW_MIDDLE).abs() < 0.001);
+        }
+
+        let without_cap_height = metrics(800., -200., 100., 0.);
+        let (ascent, descent) = line_extents(&without_cap_height);
+        assert!((ascent - 0.85).abs() < 0.001 && (descent - 0.25).abs() < 0.001);
+    }
 
     #[test]
     fn unshaped_lines_preserve_cursor_boundaries() -> Result<()> {
