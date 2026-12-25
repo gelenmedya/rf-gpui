@@ -1671,6 +1671,12 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
     text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
     let lilex_id = text_system.font_id(&font("Lilex"))?;
     let font_size = px(20.);
+    // Windows divides a line's height by the font's cap height, not by its ascent and descent.
+    let (primary_extents, mixed_extents) = if cfg!(windows) {
+        ((px(18.28), px(1.72)), (px(21.26), px(4.74)))
+    } else {
+        ((px(16.), px(4.)), (px(20.5), px(5.5)))
+    };
 
     for primary in [
         Font {
@@ -1691,7 +1697,7 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
             );
             assert_ascent_and_descent(
                 &layout,
-                (px(16.), px(4.)),
+                primary_extents,
                 &format!("{text:?} in {primary:?}"),
             );
         }
@@ -1714,7 +1720,7 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
     );
     assert_ascent_and_descent(
         &layout,
-        (px(20.5), px(5.5)),
+        mixed_extents,
         "a run in a taller font the caller asked for counts towards the line",
     );
     Ok(())
