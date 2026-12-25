@@ -1,6 +1,6 @@
 use crate::{
     AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, LongPressEvent, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
+    MouseExitEvent, MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -96,6 +96,18 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                 window,
                 cx,
             )
+        }
+    });
+
+    // The pointer can leave the window without a final MouseMove, and the window keeps its last
+    // position, so a tooltip would stay, or still be shown, over an element it has left.
+    window.on_mouse_event({
+        let active_tooltip = active_tooltip.clone();
+        let long_press_tooltip_active = long_press_tooltip_active.clone();
+        move |_: &MouseExitEvent, _phase, window: &mut Window, _cx| {
+            if !long_press_tooltip_active.get() {
+                clear_active_tooltip(&active_tooltip, window);
+            }
         }
     });
 

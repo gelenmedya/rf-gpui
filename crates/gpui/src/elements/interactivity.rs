@@ -5354,6 +5354,54 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
     }
 
+    /// The pointer leaves the window without a last move over it: neither a tooltip that waits nor one that shows may stay.
+    #[test]
+    fn tooltip_goes_when_the_pointer_leaves_the_window() {
+        for shown_first in [false, true] {
+            let (mut test_app, any_window, captured_active_tooltip) =
+                setup_tooltip_owner_test(None);
+            let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+            let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+            if shown_first {
+                test_app
+                    .background_executor()
+                    .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+                test_app.run_until_parked();
+                test_app.run_frame();
+            }
+            assert_eq!(
+                matches!(
+                    active_tooltip.borrow().as_ref(),
+                    Some(ActiveTooltip::Visible { .. })
+                ),
+                shown_first
+            );
+
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.dispatch_event(
+                        MouseExitEvent {
+                            position: point(px(10.), px(10.)),
+                            ..Default::default()
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .unwrap();
+            test_app
+                .background_executor()
+                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            test_app.run_until_parked();
+            test_app.run_frame();
+
+            assert!(
+                active_tooltip.borrow().is_none(),
+                "shown first: {shown_first}"
+            );
+        }
+    }
+
     struct MouseDownOutOwner {
         mouse_down_out_count: Rc<RefCell<usize>>,
     }
