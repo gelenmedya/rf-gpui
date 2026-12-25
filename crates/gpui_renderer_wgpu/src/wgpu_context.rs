@@ -1,3 +1,4 @@
+use crate::wgpu_renderer::SharedPipelines;
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -19,6 +20,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    shared_pipelines: Arc<Mutex<SharedPipelines>>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -310,6 +312,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            shared_pipelines: Default::default(),
         }
     }
 
@@ -421,6 +424,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            shared_pipelines: Default::default(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -856,6 +860,11 @@ impl WgpuContext {
     /// When this returns true, the context should be recreated.
     pub fn device_lost(&self) -> bool {
         self.errors.device_lost()
+    }
+
+    /// The pipelines built on this device, shared by its renderers.
+    pub(crate) fn shared_pipelines(&self) -> &Arc<Mutex<SharedPipelines>> {
+        &self.shared_pipelines
     }
 
     /// The device-wide error state, shared with renderers on this device.
