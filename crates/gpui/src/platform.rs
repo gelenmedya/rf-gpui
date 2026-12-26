@@ -3176,6 +3176,10 @@ pub struct WindowOptions {
 )]
 #[allow(missing_docs)]
 pub struct WindowParams {
+    /// Windows decides when to show a popup before the renderer applies its background.
+    #[cfg(target_os = "windows")]
+    pub window_background: WindowBackgroundAppearance,
+
     /// Whether the window opens windowed, maximized or fullscreen, and its
     /// bounds when windowed or restored.
     pub window_bounds: WindowBounds,

@@ -1752,6 +1752,8 @@ impl Window {
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
+                #[cfg(target_os = "windows")]
+                window_background,
                 window_bounds,
                 titlebar,
                 kind,
