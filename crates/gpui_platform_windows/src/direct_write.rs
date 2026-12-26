@@ -25,6 +25,16 @@ use windows_numerics::Vector2;
 
 use gpui::*;
 
+/// Text drawn the way GDI's ClearType draws it, as in File Explorer's list: each glyph on a whole
+/// pixel with its outline fitted to the pixel grid, lines laid out with GDI's whole-pixel advances,
+/// and a gamma of 1.6. Off by default. The application sets it before its first window draws:
+/// the gamma is read then, and glyphs already in the atlas keep the look they were drawn with.
+pub static GDI_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn gdi_text() -> bool {
+    GDI_TEXT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
@@ -59,8 +69,12 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
         let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
+        // With `GDI_TEXT`, 1.6: compared pixel by pixel with File Explorer's own names (26 in
+        // Large icons, on a system whose ClearType gamma is 1.8), a difference of 1,024 a name,
+        // against 2,288 with the system's 1.8 and 19,172 with 1.4.
+        let gamma = if gdi_text() { 1.6 } else { params.GetGamma() };
         FontRenderingParams {
-            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
+            gamma_ratios: gpui::get_gamma_correction_ratios(gamma),
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
             #[cfg(feature = "d3d11")]
             subpixel_enhanced_contrast: params.GetEnhancedContrast(),
@@ -817,12 +831,27 @@ impl DirectWriteState {
                 // width would put it at infinity. It doesn't wrap, so start with no width and set
                 // the text's width once its fonts are set.
                 let max_width = if right_to_left { 0.0 } else { f32::INFINITY };
-                let layout = components.factory.CreateTextLayout(
-                    text_wide,
-                    &format,
-                    max_width,
-                    f32::INFINITY,
-                )?;
+                // With `GDI_TEXT`, GDI's whole-pixel advances too: glyphs put on whole pixels with
+                // the natural advances (fractions) came out 6 or 7 px apart at random ("Jueg os").
+                // Laid out in logical pixels (1 pixel per DIP): exact at 100 %, close elsewhere.
+                let layout = if gdi_text() {
+                    components.factory.CreateGdiCompatibleTextLayout(
+                        text_wide,
+                        &format,
+                        max_width,
+                        f32::INFINITY,
+                        1.0,
+                        None,
+                        false,
+                    )?
+                } else {
+                    components.factory.CreateTextLayout(
+                        text_wide,
+                        &format,
+                        max_width,
+                        f32::INFINITY,
+                    )?
+                };
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
                 utf8_offset += first_run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -1007,18 +1036,37 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<IDWriteGlyphRunAnalysis> {
-        let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
+        // With `GDI_TEXT`, GDI's ClearType: the natural mode puts glyphs at quarter pixels and
+        // keeps their outlines as drawn, thinner and lighter than File Explorer's. Color layers
+        // (emoji) keep the natural mode.
+        let gdi = gdi_text();
+        let (rendering_mode, grid_fit_mode, measuring_mode) = if gdi {
+            (
+                DWRITE_RENDERING_MODE1_GDI_CLASSIC,
+                DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_MEASURING_MODE_GDI_CLASSIC,
+            )
+        } else {
+            let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
+            (rendering_mode, grid_fit_mode, DWRITE_MEASURING_MODE_NATURAL)
+        };
         let antialias_mode = if params.subpixel_rendering {
             DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE
         } else {
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
         };
         self.with_glyph_run(params, |glyph_run, origin| unsafe {
+            // GDI puts each glyph on the nearest whole pixel, whatever its subpixel variant.
+            let origin = if gdi {
+                Vector2::new(origin.X.round(), origin.Y)
+            } else {
+                origin
+            };
             Ok(components.factory.CreateGlyphRunAnalysis(
                 glyph_run,
                 None,
                 rendering_mode,
-                DWRITE_MEASURING_MODE_NATURAL,
+                measuring_mode,
                 grid_fit_mode,
                 antialias_mode,
                 origin.X,
