@@ -70,6 +70,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::toplevel_drag::v1::client::{
+    xdg_toplevel_drag_manager_v1, xdg_toplevel_drag_v1,
+};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -265,6 +268,7 @@ pub(crate) struct Globals {
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    toplevel_drag_manager: Option<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1>,
     pub(super) executor: ForegroundExecutor,
     pub(super) frame_ping: Ping,
 }
@@ -316,6 +320,7 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            toplevel_drag_manager: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
             frame_ping,
@@ -393,6 +398,7 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
+    window_drag: Option<WindowDrag>,
     click: ClickState,
     repeat: KeyRepeat,
     pub(super) modifiers: Modifiers,
@@ -531,6 +537,7 @@ where
 pub(crate) enum DataSourceKind {
     Clipboard,
     Drag,
+    WindowDrag,
 }
 
 pub(crate) struct ExternalDrag {
@@ -538,6 +545,22 @@ pub(crate) struct ExternalDrag {
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
 }
+
+/// A drag that carries one of our own windows (`xdg_toplevel_drag_v1`). Source and targets are both this process.
+struct WindowDrag {
+    source: wl_data_source::WlDataSource,
+    drag: xdg_toplevel_drag_v1::XdgToplevelDragV1,
+    on_end: Box<dyn FnOnce()>,
+    /// The window under the pointer, the offer it accepted and where the pointer is in it.
+    over: Option<(
+        WaylandWindowStatePtr,
+        wl_data_offer::WlDataOffer,
+        Point<Pixels>,
+    )>,
+}
+
+/// Offered so that other programs' drop targets leave the drag alone.
+const WINDOW_DRAG_MIME_TYPE: &str = "application/x-gpui-window-drag";
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
     paths
@@ -722,6 +745,60 @@ impl WaylandClientStatePtr {
             bytes: uri_list.into_bytes(),
             window,
         });
+        true
+    }
+
+    pub(super) fn start_window_drag(
+        &self,
+        surface: &wl_surface::WlSurface,
+        on_end: Box<dyn FnOnce()>,
+    ) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.window_drag.is_some() {
+            return false;
+        }
+        let (Some(manager), Some(data_device_manager), Some(data_device)) = (
+            state.globals.toplevel_drag_manager.as_ref(),
+            state.globals.data_device_manager.as_ref(),
+            state.data_device.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let serial = state.serial_tracker.get(SerialKind::MousePress);
+        let source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::WindowDrag);
+        source.offer(WINDOW_DRAG_MIME_TYPE.to_string());
+        source.set_actions(DndAction::Move);
+        // has to exist before the drag starts
+        let drag = manager.get_xdg_toplevel_drag(&source, &state.globals.qh, ());
+        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+
+        state.window_drag = Some(WindowDrag {
+            source,
+            drag,
+            on_end,
+            over: None,
+        });
+        true
+    }
+
+    pub(super) fn attach_to_window_drag(
+        &self,
+        toplevel: &xdg_toplevel::XdgToplevel,
+        offset: Point<Pixels>,
+    ) -> bool {
+        let client = self.get_client();
+        let state = client.borrow();
+        let Some(window_drag) = state.window_drag.as_ref() else {
+            return false;
+        };
+        window_drag.drag.attach(
+            toplevel,
+            f32::from(offset.x) as i32,
+            f32::from(offset.y) as i32,
+        );
         true
     }
 
@@ -1112,6 +1189,7 @@ impl WaylandConnection {
                 uri_read_generation: 0,
             },
             external_drag: None,
+            window_drag: None,
             click: ClickState {
                 last_click: Instant::now(),
                 last_mouse_button: None,
@@ -1707,6 +1785,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_drag_v1::XdgToplevelDragV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
@@ -2979,6 +3059,22 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 id: data_offer,
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
+                if state.window_drag.is_some() {
+                    let (Some(data_offer), Some(window)) =
+                        (data_offer, get_window(&mut state, &surface.id()))
+                    else {
+                        return;
+                    };
+                    data_offer.accept(serial, Some(WINDOW_DRAG_MIME_TYPE.to_string()));
+                    data_offer.set_actions(DndAction::Move, DndAction::Move);
+                    let position = Point::new(x.into(), y.into());
+                    if let Some(window_drag) = state.window_drag.as_mut() {
+                        window_drag.over = Some((window.clone(), data_offer, position));
+                    }
+                    drop(state);
+                    window.window_drag_event(gpui::WindowDragEvent::Moved(position));
+                    return;
+                }
                 if let Some(data_offer) = data_offer {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
@@ -3060,6 +3156,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(window_drag) = state.window_drag.as_mut() {
+                    let position = Point::new(x.into(), y.into());
+                    if let Some((window, _, at)) = window_drag.over.as_mut() {
+                        *at = position;
+                        let window = window.clone();
+                        drop(state);
+                        window.window_drag_event(gpui::WindowDragEvent::Moved(position));
+                    }
+                    return;
+                }
                 let Some((drag_window, input)) =
                     state.drag.handle_motion(Point::new(x.into(), y.into()))
                 else {
@@ -3069,6 +3175,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 drag_window.handle_input(input);
             }
             wl_data_device::Event::Leave => {
+                if let Some(window_drag) = state.window_drag.as_mut() {
+                    if let Some((window, offer, _)) = window_drag.over.take() {
+                        offer.destroy();
+                        drop(state);
+                        window.window_drag_event(gpui::WindowDragEvent::Left);
+                    }
+                    return;
+                }
                 let input = state.drag.handle_leave();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3076,6 +3190,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Drop => {
+                if let Some(window_drag) = state.window_drag.as_mut() {
+                    if let Some((window, offer, position)) = window_drag.over.take() {
+                        offer.finish();
+                        offer.destroy();
+                        drop(state);
+                        window.window_drag_event(gpui::WindowDragEvent::Dropped(position));
+                    }
+                    return;
+                }
                 let input = state.drag.handle_drop();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3148,6 +3271,22 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 };
                 let bytes = external_drag.bytes.clone();
                 state.clipboard.send_bytes(fd, bytes);
+            }
+            (
+                DataSourceKind::WindowDrag,
+                wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
+            ) => {
+                // Cancelled is also the ordinary end over the empty desktop: the dragged window stays where it is.
+                let Some(window_drag) = state.window_drag.take() else {
+                    return;
+                };
+                window_drag.drag.destroy();
+                window_drag.source.destroy();
+                if let Some((_, offer, _)) = window_drag.over {
+                    offer.destroy();
+                }
+                drop(state);
+                (window_drag.on_end)();
             }
             (
                 DataSourceKind::Drag,

@@ -24,7 +24,8 @@ use crate::{
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    WindowControls, WindowDragEvent, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -7782,6 +7783,45 @@ impl Window {
         self.platform_window.on_should_close(Box::new(move || {
             cx.update(|window, cx| f(window, cx)).unwrap_or(true)
         }))
+    }
+
+    /// Starts a drag that can carry one of the application's windows along with the pointer, as browsers do when a tab is pulled
+    /// out. To be called while the mouse button is held in this window. The platform takes the pointer: the window gets no
+    /// release, so end any [`App::active_drag`] yourself. `on_end` runs once the button is up. Wayland only
+    /// (`xdg_toplevel_drag_v1`); returns false where it is not there.
+    pub fn start_window_drag(&mut self, cx: &App, on_end: impl FnOnce(&mut App) + 'static) -> bool {
+        let cx = cx.to_async();
+        let executor = cx.foreground_executor().clone();
+        self.platform_window.start_window_drag(Box::new(move || {
+            executor.spawn(async move { cx.update(on_end) }).detach();
+        }))
+    }
+
+    /// Hangs this window on the running window drag: it follows the pointer until the button is up, and pointer events go to the
+    /// windows under it. `offset` is the point of the window that stays under the pointer.
+    pub fn attach_to_window_drag(&self, offset: Point<Pixels>) -> bool {
+        self.platform_window.attach_to_window_drag(offset)
+    }
+
+    /// Hears a window drag passing over this window or ending on it.
+    pub fn on_window_drag(
+        &self,
+        cx: &App,
+        f: impl FnMut(WindowDragEvent, &mut Window, &mut App) + 'static,
+    ) {
+        let cx = self.to_async(cx);
+        let executor = cx.foreground_executor().clone();
+        let f = Rc::new(RefCell::new(f));
+        self.platform_window.on_window_drag(Box::new(move |event| {
+            let mut cx = cx.clone();
+            let f = f.clone();
+            executor
+                .spawn(async move {
+                    cx.update(|window, cx| (f.borrow_mut())(event, window, cx))
+                        .ok();
+                })
+                .detach();
+        }));
     }
 
     /// Register an action listener on this node for the next frame. The type of action
