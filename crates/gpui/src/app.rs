@@ -514,6 +514,9 @@ pub enum QuitMode {
 pub enum CursorHideMode {
     /// Never hide the cursor automatically.
     Never,
+    /// Hide only when text goes into the focused input handler, IME composition included. A character key
+    /// that a view uses as a shortcut (Space over a list) leaves the cursor alone.
+    OnTextInput,
     /// Hide on character-producing key presses and text input, including IME composition.
     OnTyping,
     /// Hide as for [`Self::OnTyping`], *and* when a key binding
@@ -525,9 +528,13 @@ pub enum CursorHideMode {
 impl CursorHideMode {
     pub(crate) fn hides_on_typing(self) -> bool {
         match self {
-            Self::Never => false,
+            Self::Never | Self::OnTextInput => false,
             Self::OnTyping | Self::OnTypingAndAction => true,
         }
+    }
+
+    pub(crate) fn hides_on_text_input(self) -> bool {
+        self != Self::Never
     }
 }
 

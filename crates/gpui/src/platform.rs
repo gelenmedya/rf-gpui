@@ -2473,7 +2473,7 @@ pub struct PlatformInputHandler {
 
 /// IME input can arrive without a character-producing key press.
 fn hide_cursor_for_text_input(text: &str, cx: &App) {
-    if !text.is_empty() && cx.cursor_hide_mode.hides_on_typing() {
+    if !text.is_empty() && cx.cursor_hide_mode.hides_on_text_input() {
         cx.platform.hide_cursor_until_mouse_moves();
     }
 }

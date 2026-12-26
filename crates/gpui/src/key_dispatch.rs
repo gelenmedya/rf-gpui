@@ -2574,6 +2574,35 @@ mod tests {
     }
 
     #[crate::test]
+    fn only_text_input_hides_the_cursor_when_asked_to(cx: &mut TestAppContext) {
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.run_frame();
+        cx.update(|_, cx| cx.set_cursor_hide_mode(crate::CursorHideMode::OnTextInput));
+        // the key alone, as a list gets it: no text goes anywhere
+        cx.update(|window, cx| {
+            let mut keystroke = Keystroke::parse("space").unwrap();
+            keystroke.key_char = Some(" ".into());
+            let event = crate::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            };
+            window.dispatch_event(crate::PlatformInput::KeyDown(event), cx);
+            assert!(cx.is_cursor_visible());
+        });
+        let mut platform = cx.platform_window();
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_text_in_range(None, "a");
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+    }
+
+    #[crate::test]
     fn test_ime_shortcut_candidates(cx: &mut TestAppContext) {
         let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
