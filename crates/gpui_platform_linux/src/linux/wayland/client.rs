@@ -557,14 +557,21 @@ fn data_offer_to_evict<Id: PartialEq>(
 }
 
 /// The keys held during a drag of our own over one of our windows, as far as `action` tells them.
+/// `held` are those known so far, and `copy_was_picked` says whether this drag was a copy before.
 ///
 /// Mutter keeps the keyboard to itself while a drag runs and sends no window its keys: it picks the
 /// drag's action by them instead. Our windows prefer a move, so a copy means Control is held. Shift
 /// asks for the move that is picked without it too, and cannot be told.
-fn own_drag_modifiers(action: DndAction) -> Modifiers {
-    Modifiers {
-        control: action == DndAction::Copy,
-        ..Default::default()
+///
+/// A move alone says nothing: a compositor may take the keyboard away and never look at the keys.
+/// Those held when the drag began stand then.
+fn own_drag_modifiers(held: Modifiers, action: DndAction, copy_was_picked: bool) -> Modifiers {
+    if action == DndAction::Copy {
+        Modifiers::control()
+    } else if copy_was_picked {
+        Modifiers::none()
+    } else {
+        held
     }
 }
 
@@ -584,6 +591,8 @@ pub(crate) struct ExternalDrag {
     start_position: Option<Point<Pixels>>,
     window: WaylandWindowStatePtr,
     icon: DragIcon,
+    /// The compositor picked a copy for this drag over a window of ours: see `own_drag_modifiers`.
+    copy_was_picked: bool,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -787,6 +796,7 @@ impl WaylandClientStatePtr {
             start_position: state.mouse_location,
             window,
             icon,
+            copy_was_picked: false,
         });
         true
     }
@@ -2203,6 +2213,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
                 state.restore_cursor_after_hide();
+                // The keys are not told to this client any more: one held now (Alt+Tab) may be let
+                // go elsewhere, and a later drop must not see it as still held. A drag of our own
+                // takes the keyboard away too, and needs the keys it began with until it ends.
+                if state.external_drag.is_none() {
+                    state.modifiers = Modifiers::default();
+                }
 
                 if let Some(window) = keyboard_focused_window {
                     if let Some(ref mut compose) = state.compose_state {
@@ -3275,8 +3291,13 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
             if !is_own_drag || state.keyboard_focused_window.is_some() {
                 return;
             }
-            let modifiers = own_drag_modifiers(action);
-            if state.modifiers == modifiers {
+            let held = state.modifiers;
+            let Some(external_drag) = state.external_drag.as_mut() else {
+                return;
+            };
+            let modifiers = own_drag_modifiers(held, action, external_drag.copy_was_picked);
+            external_drag.copy_was_picked |= action == DndAction::Copy;
+            if held == modifiers {
                 return;
             }
             state.modifiers = modifiers;
@@ -3355,6 +3376,9 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 external_drag.source.destroy();
+                if state.keyboard_focused_window.is_none() {
+                    state.modifiers = Modifiers::default();
+                }
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);
@@ -3483,9 +3507,23 @@ mod tests {
 
     #[test]
     fn a_copy_picked_for_our_own_drag_means_control_is_held() {
-        assert_eq!(own_drag_modifiers(DndAction::Copy), Modifiers::control());
-        assert_eq!(own_drag_modifiers(DndAction::Move), Modifiers::none());
-        assert_eq!(own_drag_modifiers(DndAction::None), Modifiers::none());
+        let none = Modifiers::none();
+        let control = Modifiers::control();
+        assert_eq!(own_drag_modifiers(none, DndAction::Copy, false), control);
+        assert_eq!(own_drag_modifiers(control, DndAction::Copy, true), control);
+        // Let go again.
+        assert_eq!(own_drag_modifiers(control, DndAction::Move, true), none);
+        assert_eq!(own_drag_modifiers(control, DndAction::None, true), none);
+    }
+
+    #[test]
+    fn a_move_alone_leaves_the_keys_the_drag_began_with() {
+        let control = Modifiers::control();
+        assert_eq!(own_drag_modifiers(control, DndAction::Move, false), control);
+        assert_eq!(
+            own_drag_modifiers(Modifiers::none(), DndAction::Move, false),
+            Modifiers::none()
+        );
     }
 
     #[test]
