@@ -346,11 +346,14 @@ impl LinuxPlatform {
 
     /// Connects in the initial mode, before the app finishes launching.
     ///
+    /// If the display server can't be reached, or lacks something this platform requires (a
+    /// seat, for instance), the app can't start: the reason is printed to standard error and the
+    /// process exits with code 1.
+    ///
     /// # Panics
     ///
-    /// Panics if the allowed modes don't allow the initial mode, or if its display server can't
-    /// be reached, since the app can't start. A windowed initial mode whose environment names no
-    /// allowed display server starts headless when that's allowed.
+    /// Panics if the allowed modes don't allow the initial mode. A windowed initial mode whose
+    /// environment names no allowed display server starts headless when that's allowed.
     fn connect_initially(&self) {
         let request = self
             .initial_windowing
@@ -372,9 +375,13 @@ impl LinuxPlatform {
         };
         match backend {
             Some((backend, environment)) => {
-                let connection = self
-                    .connect(backend, environment, startup)
-                    .unwrap_or_else(|error| panic!("{error:#}"));
+                let connection = match self.connect(backend, environment, startup) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        eprintln!("Unable to start: {error:#}");
+                        std::process::exit(1);
+                    }
+                };
                 self.replace_connection(connection);
             }
             None => assert!(
