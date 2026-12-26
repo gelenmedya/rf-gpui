@@ -859,9 +859,19 @@ impl WindowsWindowInner {
         if !self.is_registered() {
             return;
         }
+        // DWM's opening animation draws a maximized window whose content starts below the hidden
+        // frame edge too high (15 px at 100 %) and drops it into place at the end (rustyfiles
+        // issue 5329). Such a window opens without the animation; its later ones stay.
+        let in_place = self.hide_title_bar && show == SW_SHOWMAXIMIZED;
+        if in_place {
+            set_transitions_disabled(self.hwnd, true);
+        }
         // SAFETY: The frame callback returned without closing this window.
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
+        }
+        if in_place {
+            set_transitions_disabled(self.hwnd, false);
         }
         if self.is_registered() {
             self.state.sync_after_placement();
@@ -2742,6 +2752,21 @@ fn apply_background_appearance(
         MicaBackdrop | MicaAltBackdrop => {}
     }
     Ok(())
+}
+
+/// Turns DWM's opening, minimizing and closing animations off or back on for one window.
+fn set_transitions_disabled(hwnd: HWND, disabled: bool) {
+    let value = BOOL::from(disabled);
+    // SAFETY: DWM reads one BOOL during the call.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const value).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    }
+    .log_err();
 }
 
 fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
