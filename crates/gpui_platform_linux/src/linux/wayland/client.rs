@@ -556,6 +556,18 @@ fn data_offer_to_evict<Id: PartialEq>(
         .or_else(|| older.iter().position(|offer| Some(offer) != drag))
 }
 
+/// The keys held during a drag of our own over one of our windows, as far as `action` tells them.
+///
+/// Mutter keeps the keyboard to itself while a drag runs and sends no window its keys: it picks the
+/// drag's action by them instead. Our windows prefer a move, so a copy means Control is held. Shift
+/// asks for the move that is picked without it too, and cannot be told.
+fn own_drag_modifiers(action: DndAction) -> Modifiers {
+    Modifiers {
+        control: action == DndAction::Copy,
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
     Clipboard,
@@ -3081,9 +3093,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let uri_read_generation =
                         state.drag.begin_uri_read(Point::new(x.into(), y.into()));
 
-                    const ACTIONS: DndAction = DndAction::Copy;
-                    data_offer.set_actions(ACTIONS, ACTIONS);
-
                     // Reading our own offer back through the pipe would leave the drag without a
                     // window until the read finished: no preview, and a release meanwhile dropped
                     // nothing. `external_drag` alone does not make the offer ours: a compositor
@@ -3094,6 +3103,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         |offer| offer.id() == data_offer.id(),
                         &self_mime,
                     );
+                    if is_own_offer {
+                        // Both, so that the compositor can answer with the one the held keys ask
+                        // for: see `own_drag_modifiers`.
+                        data_offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                    } else {
+                        data_offer.set_actions(DndAction::Copy, DndAction::Copy);
+                    }
                     if let Some((paths, start_position)) = state
                         .external_drag
                         .as_mut()
@@ -3242,6 +3258,39 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+
+        if let wl_data_offer::Event::Action {
+            dnd_action: WEnum::Value(action),
+        } = event
+        {
+            let self_mime = state.clipboard.self_mime();
+            let is_own_drag = state.external_drag.is_some()
+                && state.drag.data_offer.as_ref() == Some(data_offer)
+                && offer_has_mime_type(
+                    &state.data_offers,
+                    |offer| offer.id() == data_offer.id(),
+                    &self_mime,
+                );
+            // A compositor that leaves the keyboard with the window tells the keys themselves.
+            if !is_own_drag || state.keyboard_focused_window.is_some() {
+                return;
+            }
+            let modifiers = own_drag_modifiers(action);
+            if state.modifiers == modifiers {
+                return;
+            }
+            state.modifiers = modifiers;
+            let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock: state.capslock,
+            });
+            let window = state.drag.window.clone();
+            drop(state);
+            if let Some(window) = window {
+                window.handle_input(input);
+            }
+            return;
+        }
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
             // Drag and drop
@@ -3431,6 +3480,13 @@ mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
     use super::*;
+
+    #[test]
+    fn a_copy_picked_for_our_own_drag_means_control_is_held() {
+        assert_eq!(own_drag_modifiers(DndAction::Copy), Modifiers::control());
+        assert_eq!(own_drag_modifiers(DndAction::Move), Modifiers::none());
+        assert_eq!(own_drag_modifiers(DndAction::None), Modifiers::none());
+    }
 
     #[test]
     fn only_an_offer_with_our_own_type_is_our_drag() {
