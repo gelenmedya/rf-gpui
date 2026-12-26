@@ -2874,8 +2874,19 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
     const MIN_SCALE: f64 = 1.0;
     const MAX_SCALE: f64 = 20.0;
 
-    let dpi_factor =
+    let dpi_factor_raw =
         ((ppmm * (QUANTIZE_STEP * MM_PER_INCH / BASE_DPI)).round() / QUANTIZE_STEP).max(MIN_SCALE);
+
+    // Reject unreasonable DPI from misreported EDID (e.g. TV reports 160x90mm for 1360x768 → huge scale)
+    let dpi_factor = if dpi_factor_raw <= 2.5 {
+        dpi_factor_raw
+    } else {
+        log::warn!(
+            "Calculated DPI factor {} is unreasonably large, using 1.0",
+            dpi_factor_raw
+        );
+        1.0
+    };
 
     let validated_factor = if dpi_factor <= MAX_SCALE {
         dpi_factor
