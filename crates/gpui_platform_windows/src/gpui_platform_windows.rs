@@ -33,7 +33,7 @@ mod window;
 mod wrapper;
 
 pub use platform::WindowsPlatform;
-pub use window::{KEEP_ACTIVE_LOOK, SMOOTH_SCROLL};
+pub use window::{BUSY_CURSOR, KEEP_ACTIVE_LOOK, SMOOTH_SCROLL, set_busy_cursor};
 
 /// The app's own light / dark for every window's frame and system backdrop (`None`: follow
 /// Windows). Windows made afterwards get it before they are first shown, and a change of Windows'
