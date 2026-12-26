@@ -85,6 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
+    drag_icon::{DragIcon, DragIconLayout},
     window::WaylandWindowStatePtr,
 };
 
@@ -570,6 +571,7 @@ pub(crate) struct ExternalDrag {
     /// first enter: Hyprland reports that enter at the middle of the surface.
     start_position: Option<Point<Pixels>>,
     window: WaylandWindowStatePtr,
+    icon: DragIcon,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -750,7 +752,15 @@ impl WaylandClientStatePtr {
         // Tells this drag's offer from another application's when it enters a window of ours.
         source.offer(state.clipboard.self_mime());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        // Empty until the pointer leaves the window (`show_drag_icon`): inside it GPUI draws the
+        // drag's view.
+        let icon = DragIcon::new(&state.globals);
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            Some(icon.surface()),
+            serial.as_raw(),
+        );
 
         state.external_drag = Some(ExternalDrag {
             source,
@@ -764,8 +774,32 @@ impl WaylandClientStatePtr {
             ),
             start_position: state.mouse_location,
             window,
+            icon,
         });
         true
+    }
+
+    /// Whether the drag now running was started by `surface`'s window.
+    pub(super) fn is_external_drag_source(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.0.upgrade().is_some_and(|client| {
+            client
+                .borrow()
+                .external_drag
+                .as_ref()
+                .is_some_and(|drag| drag.window.surface().id() == surface.id())
+        })
+    }
+
+    pub(super) fn show_drag_icon(
+        &self,
+        image: &gpui::BgraImage,
+        layout: DragIconLayout,
+        scale: f32,
+    ) -> anyhow::Result<()> {
+        match self.get_client().borrow_mut().external_drag.as_mut() {
+            Some(drag) => drag.icon.show(image, layout, scale),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn enable_ime(&self) {
@@ -3065,12 +3099,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .as_mut()
                         .filter(|_| is_own_offer)
                         .map(|external_drag| {
+                            let is_source_window = external_drag.window.ptr_eq(&drag_window);
+                            if is_source_window {
+                                // GPUI draws the drag's view here: the picture would be a second.
+                                external_drag.icon.hide();
+                            }
                             (
                                 external_drag.paths.clone(),
                                 external_drag
                                     .start_position
                                     .take()
-                                    .filter(|_| external_drag.window.ptr_eq(&drag_window)),
+                                    .filter(|_| is_source_window),
                             )
                         })
                     {

@@ -1,6 +1,7 @@
 use crate::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty, Entity,
-    ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, CursorStyle, Empty,
+    Entity, ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window,
+    WindowId, point, px, size,
 };
 use std::{any::Any, mem, sync::Arc};
 
@@ -42,7 +43,11 @@ struct PlatformDrag {
 }
 
 enum PlatformDragState {
-    Suspended(AnyDrag),
+    Suspended {
+        drag: AnyDrag,
+        /// The platform has the picture of this drag, made since the pointer left the window.
+        has_icon: bool,
+    },
     /// A drop can consume the active drag before the platform ends the session.
     RestoredInSourceWindow,
 }
@@ -58,6 +63,16 @@ impl App {
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {
         self.drag.active.is_some()
+    }
+
+    /// Whether a drag of this app was handed to the platform and is now outside the window it
+    /// began in. A drag's view asks this to leave out what a drop in that window would do: the
+    /// other application decides what a drop there does.
+    pub fn is_drag_outside_its_window(&self) -> bool {
+        self.drag
+            .platform
+            .as_ref()
+            .is_some_and(|drag| matches!(&drag.state, PlatformDragState::Suspended { .. }))
     }
 
     /// Starts a drag of `value` from code, as an element's `on_drag` does once the pointer has moved
@@ -143,6 +158,45 @@ impl App {
         })
     }
 
+    /// Lays out the view of a drag that `window` handed to the platform and that is now outside
+    /// it, for the platform's picture of it. Once each time the drag leaves the window: the view
+    /// may say what a drop would do there, so the picture of an earlier leave can be out of date.
+    ///
+    /// The element's origin is `margin` from the window's. Returns it with the icon's bounds
+    /// relative to the pointer.
+    pub(crate) fn prepaint_drag_icon(
+        &mut self,
+        margin: Pixels,
+        window: &mut Window,
+    ) -> Option<(AnyElement, Bounds<Pixels>)> {
+        let source_window = window.window_handle().window_id();
+        let platform_drag = self
+            .drag
+            .platform
+            .as_mut()
+            .filter(|drag| drag.source_window == source_window)?;
+        let PlatformDragState::Suspended { drag, has_icon } = &mut platform_drag.state else {
+            return None;
+        };
+        if *has_icon || !window.platform_window.needs_external_drag_icon() {
+            return None;
+        }
+        *has_icon = true;
+        let mut element = drag.view.clone().into_any_element();
+        let margin = point(margin, margin);
+        let origin = -(drag.cursor_offset + margin);
+        let view_size = element.layout_as_root(AvailableSpace::min_size(), window, self);
+        if view_size.width <= px(0.) || view_size.height <= px(0.) {
+            return None;
+        }
+        window.with_absolute_element_offset(margin, |window| element.prepaint(window, self));
+        let size = size(
+            view_size.width + margin.x * 2.,
+            view_size.height + margin.y * 2.,
+        );
+        Some((element, Bounds::new(origin, size)))
+    }
+
     /// Evaluates drag-over styles with the drag hidden from callbacks, then restores it.
     pub(crate) fn style_drag_over(
         &mut self,
@@ -206,7 +260,10 @@ impl App {
         };
         self.drag.platform = Some(PlatformDrag {
             source_window: window.window_handle().window_id(),
-            state: PlatformDragState::Suspended(drag),
+            state: PlatformDragState::Suspended {
+                drag,
+                has_icon: false,
+            },
         });
         window.refresh();
     }
@@ -240,7 +297,7 @@ impl App {
             &mut platform_drag.state,
             PlatformDragState::RestoredInSourceWindow,
         ) {
-            PlatformDragState::Suspended(drag) => Some(drag),
+            PlatformDragState::Suspended { drag, .. } => Some(drag),
             PlatformDragState::RestoredInSourceWindow => None,
         }
     }
@@ -259,7 +316,7 @@ impl App {
             return;
         };
         match platform_drag.state {
-            PlatformDragState::Suspended(drag) => self.drag.active = Some(drag),
+            PlatformDragState::Suspended { drag, .. } => self.drag.active = Some(drag),
             state @ PlatformDragState::RestoredInSourceWindow => {
                 self.drag.platform = Some(PlatformDrag {
                     source_window: platform_drag.source_window,
@@ -277,7 +334,10 @@ impl App {
             drag.source_window == window_id
                 && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
         }) {
-            platform_drag.state = PlatformDragState::Suspended(drag);
+            platform_drag.state = PlatformDragState::Suspended {
+                drag,
+                has_icon: false,
+            };
         }
     }
 

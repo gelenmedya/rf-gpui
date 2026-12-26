@@ -1177,6 +1177,9 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
+/// Room around a drag's view in the platform's picture of it, for its shadow.
+const DRAG_ICON_MARGIN: Pixels = px(24.);
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
@@ -4302,6 +4305,7 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
+        let mut drag_icon = None;
         if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
@@ -4314,6 +4318,8 @@ impl Window {
             self.prompt = Some(prompt);
         } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
+        } else if let Some(icon) = cx.prepaint_drag_icon(DRAG_ICON_MARGIN, self) {
+            drag_icon = Some(icon);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
@@ -4341,10 +4347,13 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
-        self.paint_deferred_draws(
-            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
-            cx,
-        );
+        let overlay_deferred_draws =
+            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len();
+        if let Some((element, bounds)) = drag_icon {
+            self.paint_drag_icon(element, bounds, overlay_deferred_draws, cx);
+        } else {
+            self.paint_deferred_draws(overlay_deferred_draws, cx);
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -4447,6 +4456,31 @@ impl Window {
             return Some(element);
         }
         None
+    }
+
+    /// Paints a drag's view into a scene of its own and gives it to the platform.
+    fn paint_drag_icon(
+        &mut self,
+        mut element: AnyElement,
+        bounds: Bounds<Pixels>,
+        deferred_draws: Range<usize>,
+        cx: &mut App,
+    ) {
+        let window_scene = mem::take(&mut self.rendered_frame.scene);
+        // Subpixel text needs an opaque background, and the icon has none.
+        let subpixel_rendering = mem::replace(&mut self.can_use_subpixel_rendering, false);
+        element.paint(self, cx);
+        self.paint_deferred_draws(deferred_draws, cx);
+        self.can_use_subpixel_rendering = subpixel_rendering;
+        let mut scene = mem::replace(&mut self.rendered_frame.scene, window_scene);
+        scene.finish();
+        self.platform_window
+            .set_external_drag_icon(&crate::ExternalDragIcon {
+                scene: &scene,
+                bounds,
+            });
+        // The view's hitboxes are in this frame, at the window's corner; the next one has none.
+        self.on_next_frame(|window, _| window.refresh());
     }
 
     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
@@ -10963,6 +10997,121 @@ mod tests {
         });
         assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
         assert_eq!(*observed_drops.borrow(), [path]);
+    }
+
+    struct DragIconView;
+
+    impl Render for DragIconView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(80.)).h(px(20.)).bg(crate::black())
+        }
+    }
+
+    /// Starts a drag that shows a [`DragIconView`], hands it to the platform and draws a frame.
+    fn hand_over_drag_with_view(cx: &mut TestAppContext, needs_icon: bool) -> AnyWindowHandle {
+        let path = std::env::temp_dir().join("drag-with-icon");
+        let window: AnyWindowHandle = cx
+            .add_window(|_, _| DropTargetView {
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let platform_window = cx.platform().expect_window(window);
+        platform_window.set_start_external_drag_result(true);
+        platform_window.set_external_drag_start(crate::ExternalDragStart::Immediately);
+        platform_window.set_needs_external_drag_icon(needs_icon);
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let payload_path = path.clone();
+            let payload: crate::ExternalDragPayloadSource = Box::new(move |_, _| {
+                Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                    payload_path,
+                    false,
+                )])))
+            });
+            let view = cx.new(|_| DragIconView);
+            assert!(cx.start_drag(window, path, view, point(px(5.), px(-3.)), Some(payload)));
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            window.draw(cx).clear(cx);
+        })
+        .expect("the window is open");
+        window
+    }
+
+    #[gpui::test]
+    fn a_drag_outside_its_window_is_drawn_for_the_platform_once_each_time_it_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        let window = hand_over_drag_with_view(cx, true);
+        let platform_window = cx.platform().expect_window(window);
+        let icon = (
+            Bounds::new(point(px(-29.), px(-21.)), size(px(128.), px(68.))),
+            1,
+        );
+        assert_eq!(platform_window.external_drag_icons(), [icon]);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.rendered_frame.scene.quads.is_empty(),
+                "the icon is not painted in the window"
+            );
+            window.draw(cx).clear(cx);
+            assert_eq!(platform_window.external_drag_icons().len(), 1);
+
+            // Back over its window, the drag's view is painted there and nowhere else.
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths(Default::default()),
+                }),
+                cx,
+            );
+            assert!(!cx.is_drag_outside_its_window());
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            assert_eq!(platform_window.external_drag_icons().len(), 1);
+
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+            assert!(cx.is_drag_outside_its_window());
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.quads.is_empty());
+            assert_eq!(platform_window.external_drag_icons(), [icon, icon]);
+
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(platform_window.external_drag_icons().len(), 2);
+            assert!(!cx.is_drag_outside_its_window());
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn a_platform_that_draws_its_own_drag_picture_is_given_none(cx: &mut TestAppContext) {
+        let window = hand_over_drag_with_view(cx, false);
+        assert!(
+            cx.platform()
+                .expect_window(window)
+                .external_drag_icons()
+                .is_empty()
+        );
     }
 
     #[gpui::test]
