@@ -6607,6 +6607,9 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                if mouse_down.button == MouseButton::Left {
+                    cx.forget_platform_drag_on_press(self.handle.window_id());
+                }
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
@@ -11151,6 +11154,55 @@ mod tests {
         });
         assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
         assert_eq!(*observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn a_click_before_the_platform_ends_a_drag_drops_nothing(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-dropped-on-a-slow-program");
+        let (window, observed_drops) = start_drag_from_code(cx, path);
+        cx.platform()
+            .expect_window(window)
+            .set_external_drag_start(crate::ExternalDragStart::Immediately);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            let position = point(px(30.), px(30.));
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            window.draw(cx).clear(cx);
+            // Dropped on another program, which has not said yet that it is done with it.
+            window.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "failed to click: {update_result:?}");
+        assert!(observed_drops.borrow().is_empty());
     }
 
     #[gpui::test]

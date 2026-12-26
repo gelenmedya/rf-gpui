@@ -326,6 +326,16 @@ impl App {
         }
     }
 
+    /// Forgets a drag handed to the platform from `window_id`, once a new press shows that the one
+    /// that began it is over. The platform may report its end much later (a slow drop target), and
+    /// the release of the new press must not drop it here.
+    pub(crate) fn forget_platform_drag_on_press(&mut self, window_id: WindowId) {
+        self.drag.platform.take_if(|drag| {
+            drag.source_window == window_id
+                && matches!(&drag.state, PlatformDragState::Suspended { .. })
+        });
+    }
+
     pub(crate) fn exit_platform_file_drag(&mut self, window_id: WindowId) {
         let Some(drag) = self.drag.active.take() else {
             return;
