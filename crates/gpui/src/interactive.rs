@@ -659,6 +659,19 @@ pub enum ScrollSource {
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
+    /// A trackpad's scroll that goes on by itself: the fingers have lifted.
+    ///
+    /// The first event with this source comes at the lift. It moves nothing,
+    /// unless the fingers lifted before any movement was reported: then it is
+    /// the [`TouchPhase::Started`] one. [`TouchPhase::Ended`] follows when the
+    /// content has come to rest or a new touch has stopped it.
+    ///
+    /// A scroll can also end without this: at the lift, if nothing goes on
+    /// moving, or when it turns into a pinch.
+    ///
+    /// Only Windows reports it. Elsewhere this movement is a
+    /// [`Self::Pointer`] scroll.
+    Momentum,
 }
 
 impl Sealed for ScrollEvent {}
