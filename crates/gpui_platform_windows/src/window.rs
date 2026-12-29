@@ -1768,8 +1768,8 @@ impl PlatformWindow for WindowsWindow {
         });
     }
 
-    fn can_start_external_drag(&self) -> bool {
-        true
+    fn external_drag_start(&self) -> gpui::ExternalDragStart {
+        gpui::ExternalDragStart::OnLeavingWindow
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {

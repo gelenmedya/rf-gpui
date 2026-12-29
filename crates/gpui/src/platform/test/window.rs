@@ -68,6 +68,10 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    external_drag_start: crate::ExternalDragStart,
+    needs_external_drag_icon: bool,
+    /// The bounds of each icon given to a drag, and how many quads it is painted with.
+    external_drag_icons: Vec<(Bounds<Pixels>, usize)>,
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -215,6 +219,9 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            external_drag_start: crate::ExternalDragStart::OnLeavingWindow,
+            needs_external_drag_icon: false,
+            external_drag_icons: Vec::new(),
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
     }
@@ -513,6 +520,22 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+
+    /// When this window hands a drag to the platform, as a backend would answer it.
+    #[cfg(test)]
+    pub(crate) fn set_external_drag_start(&self, start: crate::ExternalDragStart) {
+        self.0.lock().external_drag_start = start;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_needs_external_drag_icon(&self, needs_icon: bool) {
+        self.0.lock().needs_external_drag_icon = needs_icon;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn external_drag_icons(&self) -> Vec<(Bounds<Pixels>, usize)> {
+        self.0.lock().external_drag_icons.clone()
     }
 }
 
@@ -996,8 +1019,8 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn can_start_external_drag(&self) -> bool {
-        true
+    fn external_drag_start(&self) -> crate::ExternalDragStart {
+        self.0.lock().external_drag_start
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
@@ -1008,6 +1031,17 @@ impl PlatformWindow for TestWindow {
             }
         }
         state.start_external_drag_result
+    }
+
+    fn needs_external_drag_icon(&self) -> bool {
+        self.0.lock().needs_external_drag_icon
+    }
+
+    fn set_external_drag_icon(&self, icon: &crate::ExternalDragIcon) {
+        self.0
+            .lock()
+            .external_drag_icons
+            .push((icon.bounds, icon.scene.quads.len()));
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}

@@ -1178,6 +1178,9 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
+/// Room around a drag's view in the platform's picture of it, for its shadow.
+const DRAG_ICON_MARGIN: Pixels = px(24.);
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
@@ -4318,6 +4321,7 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
+        let mut drag_icon = None;
         if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
@@ -4330,6 +4334,8 @@ impl Window {
             self.prompt = Some(prompt);
         } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
+        } else if let Some(icon) = cx.prepaint_drag_icon(DRAG_ICON_MARGIN, self) {
+            drag_icon = Some(icon);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
@@ -4357,10 +4363,13 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
-        self.paint_deferred_draws(
-            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
-            cx,
-        );
+        let overlay_deferred_draws =
+            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len();
+        if let Some((element, bounds)) = drag_icon {
+            self.paint_drag_icon(element, bounds, overlay_deferred_draws, cx);
+        } else {
+            self.paint_deferred_draws(overlay_deferred_draws, cx);
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -4466,6 +4475,31 @@ impl Window {
             return Some(element);
         }
         None
+    }
+
+    /// Paints a drag's view into a scene of its own and gives it to the platform.
+    fn paint_drag_icon(
+        &mut self,
+        mut element: AnyElement,
+        bounds: Bounds<Pixels>,
+        deferred_draws: Range<usize>,
+        cx: &mut App,
+    ) {
+        let window_scene = mem::take(&mut self.rendered_frame.scene);
+        // Subpixel text needs an opaque background, and the icon has none.
+        let subpixel_rendering = mem::replace(&mut self.can_use_subpixel_rendering, false);
+        element.paint(self, cx);
+        self.paint_deferred_draws(deferred_draws, cx);
+        self.can_use_subpixel_rendering = subpixel_rendering;
+        let mut scene = mem::replace(&mut self.rendered_frame.scene, window_scene);
+        scene.finish();
+        self.platform_window
+            .set_external_drag_icon(&crate::ExternalDragIcon {
+                scene: &scene,
+                bounds,
+            });
+        // The view's hitboxes are in this frame, at the window's corner; the next one has none.
+        self.on_next_frame(|window, _| window.refresh());
     }
 
     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
@@ -6627,11 +6661,22 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                if mouse_down.button == MouseButton::Left {
+                    cx.forget_platform_drag_on_press(self.handle.window_id());
+                }
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
+                // A Wayland compositor that sees the release before `start_drag` refuses the drag
+                // and gives the release to this window, which then drops the drag itself.
+                if mouse_up.button == MouseButton::Left
+                    && self.platform_window.external_drag_start()
+                        == crate::ExternalDragStart::Immediately
+                {
+                    cx.reclaim_platform_drag(self.handle.window_id());
+                }
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MouseExited(mouse_exited) => {
@@ -6785,11 +6830,12 @@ impl Window {
         if mouse_move.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
-            return;
-        }
-        if !self.platform_window.can_start_external_drag() {
-            return;
+        let inside =
+            Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position);
+        match self.platform_window.external_drag_start() {
+            crate::ExternalDragStart::Never => return,
+            crate::ExternalDragStart::OnLeavingWindow if inside => return,
+            crate::ExternalDragStart::OnLeavingWindow | crate::ExternalDragStart::Immediately => {}
         }
         cx.promote_active_drag(self, |window, payload| {
             window.platform_window.start_external_drag(payload)
@@ -10813,6 +10859,404 @@ mod tests {
             observed_drag_moves,
             observed_drops,
         }
+    }
+
+    struct DropTargetView {
+        observed_drops: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    impl Render for DropTargetView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().id("drop-target").size_full().on_drop({
+                let observed_drops = self.observed_drops.clone();
+                move |path: &PathBuf, _, _| observed_drops.borrow_mut().push(path.clone())
+            })
+        }
+    }
+
+    /// A window whose drag is started from code (`App::start_drag`) at the pointer, the left button down.
+    fn start_drag_from_code(
+        cx: &mut TestAppContext,
+        path: PathBuf,
+    ) -> (AnyWindowHandle, Rc<RefCell<Vec<PathBuf>>>) {
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let observed_drops = observed_drops.clone();
+                move |_, _| DropTargetView { observed_drops }
+            })
+            .into();
+        cx.platform()
+            .expect_window(window)
+            .set_start_external_drag_result(true);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let payload_path = path.clone();
+            let payload: crate::ExternalDragPayloadSource = Box::new(move |_, _| {
+                Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                    payload_path,
+                    false,
+                )])))
+            });
+            let view = cx.new(|_| Empty);
+            assert!(cx.start_drag(window, path.clone(), view, Point::default(), Some(payload)));
+            assert!(cx.has_active_drag());
+            let second = cx.new(|_| Empty);
+            assert!(
+                !cx.start_drag(window, path, second, Point::default(), None),
+                "a second drag waits for the first"
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to start drag: {update_result:?}"
+        );
+        (window, observed_drops)
+    }
+
+    #[gpui::test]
+    fn a_drag_started_from_code_is_dropped_on_the_element_under_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join("drag-from-code");
+        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(30.), px(30.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
+        assert_eq!(*observed_drops.borrow(), [path]);
+        assert!(
+            cx.platform()
+                .expect_window(window)
+                .external_drag_files()
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_started_from_code_is_handed_to_the_platform_when_it_leaves_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join("drag-from-code-out");
+        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(-1.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to promote drag: {update_result:?}"
+        );
+        assert_eq!(
+            cx.platform().expect_window(window).external_drag_files(),
+            [(path, false)]
+        );
+        assert!(observed_drops.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_platform_that_takes_drags_at_once_gets_one_before_it_leaves_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join("drag-at-once");
+        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
+        cx.platform()
+            .expect_window(window)
+            .set_external_drag_start(crate::ExternalDragStart::Immediately);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            // The pointer has not left the window, and the platform has the drag already.
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to promote drag: {update_result:?}"
+        );
+        assert_eq!(
+            cx.platform().expect_window(window).external_drag_files(),
+            [(path.clone(), false)]
+        );
+
+        // The platform reports its drag over the window it came from, which drops it there as the
+        // drag it was, not as the files it carries.
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths(smallvec::smallvec![path.clone()]),
+                }),
+                cx,
+            );
+            assert!(cx.has_active_drag());
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Pending {
+                    position: point(px(40.), px(40.)),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Submit {
+                    position: point(px(40.), px(40.)),
+                }),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
+        assert_eq!(*observed_drops.borrow(), [path]);
+    }
+
+    struct DragIconView;
+
+    impl Render for DragIconView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(80.)).h(px(20.)).bg(crate::black())
+        }
+    }
+
+    /// Starts a drag that shows a [`DragIconView`], hands it to the platform and draws a frame.
+    fn hand_over_drag_with_view(cx: &mut TestAppContext, needs_icon: bool) -> AnyWindowHandle {
+        let path = std::env::temp_dir().join("drag-with-icon");
+        let window: AnyWindowHandle = cx
+            .add_window(|_, _| DropTargetView {
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let platform_window = cx.platform().expect_window(window);
+        platform_window.set_start_external_drag_result(true);
+        platform_window.set_external_drag_start(crate::ExternalDragStart::Immediately);
+        platform_window.set_needs_external_drag_icon(needs_icon);
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let payload_path = path.clone();
+            let payload: crate::ExternalDragPayloadSource = Box::new(move |_, _| {
+                Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                    payload_path,
+                    false,
+                )])))
+            });
+            let view = cx.new(|_| DragIconView);
+            assert!(cx.start_drag(window, path, view, point(px(5.), px(-3.)), Some(payload)));
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            window.draw(cx).clear(cx);
+        })
+        .expect("the window is open");
+        window
+    }
+
+    #[gpui::test]
+    fn a_drag_outside_its_window_is_drawn_for_the_platform_once_each_time_it_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        let window = hand_over_drag_with_view(cx, true);
+        let platform_window = cx.platform().expect_window(window);
+        let icon = (
+            Bounds::new(point(px(-29.), px(-21.)), size(px(128.), px(68.))),
+            1,
+        );
+        assert_eq!(platform_window.external_drag_icons(), [icon]);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.rendered_frame.scene.quads.is_empty(),
+                "the icon is not painted in the window"
+            );
+            window.draw(cx).clear(cx);
+            assert_eq!(platform_window.external_drag_icons().len(), 1);
+
+            // Back over its window, the drag's view is painted there and nowhere else.
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths(Default::default()),
+                }),
+                cx,
+            );
+            assert!(!cx.is_drag_outside_its_window());
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            assert_eq!(platform_window.external_drag_icons().len(), 1);
+
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+            assert!(cx.is_drag_outside_its_window());
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.quads.is_empty());
+            assert_eq!(platform_window.external_drag_icons(), [icon, icon]);
+
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(platform_window.external_drag_icons().len(), 2);
+            assert!(!cx.is_drag_outside_its_window());
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn a_platform_that_draws_its_own_drag_picture_is_given_none(cx: &mut TestAppContext) {
+        let window = hand_over_drag_with_view(cx, false);
+        assert!(
+            cx.platform()
+                .expect_window(window)
+                .external_drag_icons()
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn a_release_the_platform_never_took_drops_the_drag_it_was_given(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-at-once-released");
+        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
+        cx.platform()
+            .expect_window(window)
+            .set_external_drag_start(crate::ExternalDragStart::Immediately);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(30.), px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            // Released before the platform's drag could start, so the platform refuses it.
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(30.), px(30.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            // The platform's drag ends afterwards, cancelled, and finds nothing left to end.
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
+        assert_eq!(*observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn a_click_before_the_platform_ends_a_drag_drops_nothing(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-dropped-on-a-slow-program");
+        let (window, observed_drops) = start_drag_from_code(cx, path);
+        cx.platform()
+            .expect_window(window)
+            .set_external_drag_start(crate::ExternalDragStart::Immediately);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            let position = point(px(30.), px(30.));
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+            window.draw(cx).clear(cx);
+            // Dropped on another program, which has not said yet that it is done with it.
+            window.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(update_result.is_ok(), "failed to click: {update_result:?}");
+        assert!(observed_drops.borrow().is_empty());
     }
 
     #[gpui::test]

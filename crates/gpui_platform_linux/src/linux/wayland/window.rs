@@ -31,7 +31,9 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    display::WaylandDisplay, drag_icon::DragIconLayout, serial::SerialKind,
+};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
@@ -2123,13 +2125,36 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn can_start_external_drag(&self) -> bool {
-        true
+    fn external_drag_start(&self) -> gpui::ExternalDragStart {
+        gpui::ExternalDragStart::Immediately
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let state = self.borrow();
         state.client.start_external_drag(&state.surface, payload)
+    }
+
+    fn needs_external_drag_icon(&self) -> bool {
+        let state = self.borrow();
+        state.client.is_external_drag_source(&state.surface)
+    }
+
+    fn set_external_drag_icon(&self, icon: &gpui::ExternalDragIcon) {
+        let mut state = self.borrow_mut();
+        let state = &mut *state;
+        let Some(layout) = DragIconLayout::new(icon.bounds, state.scale) else {
+            return;
+        };
+        let Some(renderer) = &mut state.renderer else {
+            return;
+        };
+        // The drag goes on without its picture.
+        if let Err(error) = renderer
+            .render_to_image(icon.scene, layout.buffer_size)
+            .and_then(|image| state.client.show_drag_icon(&image, layout, state.scale))
+        {
+            log::warn!("Failed to draw the drag icon: {error:#}");
+        }
     }
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {

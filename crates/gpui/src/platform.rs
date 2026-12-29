@@ -904,6 +904,31 @@ impl Bounds<Pixels> {
     }
 }
 
+/// The picture of a drag that was handed to the platform: the drag's own view, drawn apart from
+/// the window (see [`PlatformWindow::set_external_drag_icon`]).
+pub struct ExternalDragIcon<'a> {
+    /// What to draw, in device pixels at the window's scale, starting at the icon's top left.
+    pub scene: &'a Scene,
+    /// Where the icon stands relative to the pointer, and its size.
+    pub bounds: Bounds<Pixels>,
+}
+
+/// When a platform takes over a drag that carries an external payload (files), so that the
+/// pointer can carry it into other applications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDragStart {
+    /// The platform cannot carry a drag out of the window: it stays inside.
+    Never,
+    /// When the pointer, its left button held, leaves the window (macOS, Windows): until then
+    /// the drag is GPUI's own.
+    OnLeavingWindow,
+    /// As soon as the drag starts (Wayland). A Wayland drag needs the press's hold on the
+    /// pointer, which a compositor can take away before the pointer leaves the window (a key
+    /// binding that switches the workspace). Over its own window the platform reports the drag
+    /// back, and GPUI restores it there.
+    Immediately,
+}
+
 /// Which part of the window to resize
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeEdge {
@@ -1488,12 +1513,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
-    fn can_start_external_drag(&self) -> bool {
-        false
+    /// When a drag that carries an external payload is handed to the platform
+    /// ([`Self::start_external_drag`]).
+    fn external_drag_start(&self) -> ExternalDragStart {
+        ExternalDragStart::Never
     }
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
+    /// Whether the drag this window handed over ([`Self::start_external_drag`]) needs a picture
+    /// from it ([`Self::set_external_drag_icon`]) while the pointer is outside the window. False
+    /// where the system draws one by itself.
+    fn needs_external_drag_icon(&self) -> bool {
+        false
+    }
+    /// Gives the drag this window handed over its picture. The platform shows it while the
+    /// pointer is outside the window; inside it, the window draws the drag's view itself.
+    fn set_external_drag_icon(&self, _icon: &ExternalDragIcon) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
     fn play_system_bell(&self) {}
