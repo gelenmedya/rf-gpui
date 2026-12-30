@@ -827,6 +827,8 @@ impl MetalRenderer {
                         instance_bindings,
                         &command_encoder,
                     ),
+                // Backdrop blur is drawn by the wgpu renderer only.
+                PrimitiveBatch::Backdrops(_) => {}
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(
                         &scene.surfaces[range.clone()],

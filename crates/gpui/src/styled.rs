@@ -548,6 +548,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Blurs whatever is painted behind this element.
+    fn backdrop_blur(mut self, blur: crate::Pixels) -> Self {
+        self.style().backdrop_blur = Some(blur);
+        self
+    }
+
     /// Sets the background color of this element.
     ///
     /// This value cascades to its child elements.

@@ -38,6 +38,10 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
+        if let Some(blur) = self.backdrop_blur {
+            window.paint_backdrop(bounds, corner_radii, blur);
+        }
+
         let background_color = self.background.as_ref().and_then(Fill::color);
         if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
@@ -93,5 +97,29 @@ impl Style {
         self.border_color
             .is_some_and(|color| !color.is_transparent())
             && self.border_widths.any(|length| !length.is_zero())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{self as gpui, Styled as _, TestAppContext, div, point, px, size};
+
+    #[gpui::test]
+    fn backdrop_blur_paints_a_backdrop_and_no_blur_paints_none(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        for (blur, expected) in [(12., 1), (0., 0)] {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                div().size(px(40.)).rounded(px(8.)).backdrop_blur(px(blur))
+            });
+            cx.update(|window, _| {
+                let backdrops = &window.rendered_frame.scene.backdrops;
+                assert_eq!(backdrops.len(), expected, "blur {blur}");
+                for backdrop in backdrops {
+                    assert_eq!(backdrop.blur, blur * window.scale_factor());
+                    assert_eq!(backdrop.opacity, 1.);
+                    assert_eq!(backdrop.corner_radii.top_left.0, 8. * window.scale_factor());
+                }
+            });
+        }
     }
 }
