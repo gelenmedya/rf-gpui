@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty, Entity,
     ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
 };
 use std::{any::Any, mem, sync::Arc};
@@ -58,6 +58,37 @@ impl App {
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {
         self.drag.active.is_some()
+    }
+
+    /// Starts a drag of `value` from code, as an element's `on_drag` does once the pointer has moved
+    /// far enough with the left button down. For a view that tells a drag apart by itself (its own
+    /// threshold, a rubber-band selection beside it) and so cannot hand the gesture to `on_drag`.
+    ///
+    /// `view` renders the dragged value, `cursor_offset` from the pointer; `external_payload` is
+    /// offered to the platform if the drag leaves the window, as `external_drag_payload` is. The
+    /// drag then goes like one an element started: `on_drag_move` and `on_drop` listeners for `T`
+    /// see it, and the next mouse up drops it. Returns false, starting nothing, while another drag
+    /// is active.
+    pub fn start_drag<T: 'static, W: Render>(
+        &mut self,
+        window: &mut Window,
+        value: T,
+        view: Entity<W>,
+        cursor_offset: Point<Pixels>,
+        external_payload: Option<ExternalDragPayloadSource>,
+    ) -> bool {
+        if self.has_active_drag() {
+            return false;
+        }
+        self.start_local_drag(AnyDrag {
+            view: view.into(),
+            value: Arc::new(value),
+            cursor_offset,
+            cursor_style: None,
+            external_payload_source: external_payload,
+        });
+        window.refresh();
+        true
     }
 
     /// Gets the cursor style of the currently active drag operation.
