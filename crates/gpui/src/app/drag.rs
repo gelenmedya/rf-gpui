@@ -2,7 +2,11 @@ use crate::{
     AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
     ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
 };
-use std::{any::Any, mem, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    mem,
+    sync::Arc,
+};
 
 /// Contains state associated with an active drag operation, started by dragging an element
 /// within the window or by dragging into the app from the underlying platform.
@@ -97,6 +101,13 @@ impl App {
 
     pub(crate) fn active_drag_value(&self) -> Option<&Arc<dyn Any>> {
         self.drag.active.as_ref().map(|drag| &drag.value)
+    }
+
+    pub(crate) fn active_drag_is_drawn_by_platform(&self) -> bool {
+        self.drag
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.view.entity_type() == TypeId::of::<ExternalPaths>())
     }
 
     pub(crate) fn start_local_drag(&mut self, drag: AnyDrag) {

@@ -6662,6 +6662,7 @@ impl Window {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
                     cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
+                    self.refresh();
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -6940,7 +6941,9 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let hit_test_changed = hit_test != self.mouse_hit_test;
+        self.mouse_hit_test = hit_test;
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -6964,7 +6967,9 @@ impl Window {
         if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
-            self.refresh();
+            if hit_test_changed || !cx.active_drag_is_drawn_by_platform() {
+                self.refresh();
+            }
         }
 
         // Auto-release pointer capture on mouse up
@@ -11170,6 +11175,134 @@ mod tests {
             "failed to drop files: {update_result:?}"
         );
         assert_eq!(observed_drops.borrow().as_slice(), [dropped_path]);
+    }
+
+    #[gpui::test]
+    fn test_platform_file_drag_redraws_only_when_the_hovered_element_changes(
+        cx: &mut TestAppContext,
+    ) {
+        struct TwoTargets;
+
+        impl Render for TwoTargets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let target = |id: &'static str| {
+                    div()
+                        .id(id)
+                        .size(px(50.))
+                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.5))
+                };
+                div().flex().child(target("left")).child(target("right"))
+            }
+        }
+
+        let window: AnyWindowHandle = cx.add_window(|_, _| TwoTargets).into();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            assert!(!window.invalidator.is_dirty());
+
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(10.), px(10.)),
+                    paths: ExternalPaths([PathBuf::from("/tmp/dragged")].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(
+                window.invalidator.is_dirty(),
+                "entering over the element the pointer was last on did not redraw"
+            );
+            window.draw(cx).clear(cx);
+
+            let mut redraws_at = |x| {
+                window.dispatch_event(
+                    FileDropEvent::Pending {
+                        position: point(px(x), px(10.)),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                let redraws = window.invalidator.is_dirty();
+                window.draw(cx).clear(cx);
+                redraws
+            };
+            assert!(!redraws_at(20.), "moving within an element redrew");
+            assert!(
+                redraws_at(70.),
+                "moving onto another element did not redraw"
+            );
+            assert!(!redraws_at(80.), "moving within the other element redrew");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_local_drag_of_external_paths_redraws_its_preview_on_every_move(
+        cx: &mut TestAppContext,
+    ) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(5.))
+            }
+        }
+
+        struct Source;
+
+        impl Render for Source {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paths = ExternalPaths([PathBuf::from("/tmp/dragged")].into_iter().collect());
+                div()
+                    .id("source")
+                    .size_full()
+                    .on_drag(paths, |_, _, _, cx| cx.new(|_| Preview))
+            }
+        }
+
+        let window: AnyWindowHandle = cx.add_window(|_, _| Source).into();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(10.), px(10.)),
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            for x in [20., 30., 40.] {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(x), px(10.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag());
+                assert!(
+                    window.invalidator.is_dirty(),
+                    "the preview stayed behind at {x}"
+                );
+            }
+        })
+        .unwrap();
     }
 
     struct FocusForwarder {

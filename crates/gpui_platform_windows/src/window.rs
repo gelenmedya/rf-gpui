@@ -109,13 +109,20 @@ struct DrawCoordinator {
     /// nest GPUI draws. Nested draws are wasted work whose output is
     /// immediately redrawn, so we defer them instead.
     drawing: Cell<bool>,
+    in_drop_call: Cell<u32>,
 }
 
 impl DrawCoordinator {
     fn new() -> Self {
         Self {
             drawing: Cell::new(false),
+            in_drop_call: Cell::new(0),
         }
+    }
+
+    fn enter_drop_call(&self) -> DropCallGuard<'_> {
+        self.in_drop_call.set(self.in_drop_call.get() + 1);
+        DropCallGuard { coordinator: self }
     }
 
     fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
@@ -124,7 +131,7 @@ impl DrawCoordinator {
         // re-entrantly during GPUI-initiated draws (e.g. key dispatch or
         // opening a window draws synchronously) are deferred by GPUI's
         // `on_request_frame` callback itself, which no-ops in that case.
-        if self.drawing.get() {
+        if self.drawing.get() || self.in_drop_call.get() > 0 {
             None
         } else {
             self.drawing.set(true);
@@ -140,6 +147,17 @@ struct DrawWindowGuard<'a> {
 impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
+    }
+}
+
+struct DropCallGuard<'a> {
+    coordinator: &'a DrawCoordinator,
+}
+
+impl Drop for DropCallGuard<'_> {
+    fn drop(&mut self) {
+        let n = self.coordinator.in_drop_call.get();
+        self.coordinator.in_drop_call.set(n.saturating_sub(1));
     }
 }
 
@@ -2014,6 +2032,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        let _drop_call = self.0.resources.draw_coordinator.enter_drop_call();
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
@@ -2057,6 +2076,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        let _drop_call = self.0.resources.draw_coordinator.enter_drop_call();
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             crate::dnd_hint::set_allowed(*pdweffect);
@@ -2085,6 +2105,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        let _drop_call = self.0.resources.draw_coordinator.enter_drop_call();
         unsafe {
             self.0.resources.drop_target_helper.DragLeave().log_err();
         }
@@ -2103,6 +2124,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        let _drop_call = self.0.resources.draw_coordinator.enter_drop_call();
         let idata_obj = pdataobj.ok()?;
         // A drop while a mouse button is still held is not the user's. A drop comes when the
         // drag's source takes the button for released; when it is wrong about that (rustyfiles
@@ -3269,6 +3291,119 @@ mod tests {
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
                     "a deferred draw was not retried"
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    fn dragged_file() -> anyhow::Result<windows::Win32::System::Com::IDataObject> {
+        use windows::Win32::{
+            System::{
+                Com::{
+                    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+                },
+                Ole::CF_HDROP,
+            },
+            UI::Shell::SHCreateDataObject,
+        };
+
+        let paths = FileDragPaths::new([(PathBuf::from(r"C:\dragged.txt"), false)]);
+        let global = drop_files_global(&paths)?;
+        let format = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as _,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as _,
+            u: STGMEDIUM_0 { hGlobal: *global },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: `format` and `medium` outlive the call and describe a valid `CF_HDROP` global,
+        // which the data object owns once `SetData` succeeds.
+        unsafe {
+            let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+            data.SetData(&format, &medium, true)?;
+            std::mem::forget(global);
+            Ok(data)
+        }
+    }
+
+    #[test]
+    fn a_paint_during_a_drop_target_call_waits_for_its_end() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, WindowBounds};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::POINTL,
+            System::{
+                Ole::{DROPEFFECT_COPY, IDropTarget},
+                SystemServices::MK_LBUTTON,
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let task = Rc::new(Cell::new(None));
+                let view = DuringRender(task.clone());
+                let (handle, hwnd, vsync) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let data = dragged_file()?;
+                let target: IDropTarget =
+                    super::WindowsDragDropHandler(window.clone(), RefCell::default()).into();
+
+                let paints = Rc::new(Cell::new(0));
+                let input = window.state.callbacks.input.take();
+                window.state.callbacks.input.set(Some(Box::new({
+                    let paints = paints.clone();
+                    move |_| {
+                        paint(hwnd).unwrap();
+                        paints.set(paints.get() + 1);
+                        DispatchEventResult::default()
+                    }
+                })));
+
+                let at = POINTL::default();
+                for call in ["DragEnter", "DragOver", "DragLeave", "Drop"] {
+                    let rendered = Rc::new(Cell::new(false));
+                    task.set(Some(Box::new({
+                        let rendered = rendered.clone();
+                        move |_: &mut gpui::Window| rendered.set(true)
+                    })
+                        as Box<dyn FnOnce(&mut gpui::Window)>));
+                    handle.update(cx, |_, window, _| window.refresh())?;
+                    anyhow::ensure!(request_frames(&vsync, &worker) && is_invalidated(hwnd));
+
+                    paints.set(0);
+                    let mut effect = DROPEFFECT_COPY;
+                    // SAFETY: The target, its window and the data object are live on this thread,
+                    // and `effect` outlives each call.
+                    unsafe {
+                        match call {
+                            "DragEnter" => target.DragEnter(&data, MK_LBUTTON, at, &mut effect),
+                            "DragOver" => target.DragOver(MK_LBUTTON, at, &mut effect),
+                            "DragLeave" => target.DragLeave(),
+                            _ => target.Drop(&data, Default::default(), at, &mut effect),
+                        }
+                    }?;
+                    anyhow::ensure!(paints.get() > 0, "{call} delivered no paint");
+                    anyhow::ensure!(!rendered.get(), "the window was drawn inside {call}");
+
+                    anyhow::ensure!(
+                        request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                        "the frame deferred by {call} was not requested again"
+                    );
+                    paint(hwnd)?;
+                    anyhow::ensure!(rendered.get(), "the frame deferred by {call} never ran");
+                }
+                window.state.callbacks.input.set(input);
                 Ok(())
             },
         )?
