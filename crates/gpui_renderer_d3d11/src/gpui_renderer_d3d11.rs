@@ -78,7 +78,11 @@ impl EarlyDevices {
                     let _ = warp_made.send(());
                     devices
                 } else {
-                    DirectXDevices::new()
+                    let devices = DirectXDevices::new();
+                    if let Ok(devices) = &devices {
+                        crate::directx_renderer::warm_up_composition_swap_chain(devices);
+                    }
+                    devices
                 }
             })
             .ok()?;
@@ -91,6 +95,9 @@ impl EarlyDevices {
                         let _ = card_may_begin.recv();
                         start_trace::mark("card device thread begins");
                         let devices = DirectXDevices::create(false);
+                        if let Ok(devices) = &devices {
+                            crate::directx_renderer::warm_up_composition_swap_chain(devices);
+                        }
                         start_trace::mark("card device thread ends");
                         // (the frame thread may be parked: it moves the windows now)
                         hybrid::notify();
@@ -473,6 +480,9 @@ impl DevicesBeingMade {
             .spawn(move || {
                 let started = Instant::now();
                 let devices = DirectXDevices::create(software);
+                if let Ok(devices) = &devices {
+                    crate::directx_renderer::warm_up_composition_swap_chain(devices);
+                }
                 log::info!(
                     "{} devices for the move made in {:?}",
                     if software { "WARP" } else { "hardware" },

@@ -533,15 +533,20 @@ impl D3D11Renderer {
         if !self.target.uses_direct_composition() || self.direct_composition.is_none() {
             return self.handle_device_lost(directx_devices);
         }
+        crate::start_trace::mark("move detail: switch begins");
         let built = (|| -> Result<_> {
             let devices = DirectXRendererDevices::new(directx_devices)
                 .context("Creating DirectX devices for the move")?;
+            crate::start_trace::mark("move detail: devices wrapped");
             let resources = DirectXResources::new(&devices, self.width, self.height, self.target)
                 .context("Creating DirectX resources for the move")?;
+            crate::start_trace::mark("move detail: resources made");
             let globals = DirectXGlobalElements::new(&devices.device)
                 .context("Creating DirectXGlobalElements for the move")?;
+            crate::start_trace::mark("move detail: globals made");
             let pipelines = DirectXRenderPipelines::new(&devices.device)
                 .context("Creating DirectXRenderPipelines for the move")?;
+            crate::start_trace::mark("move detail: pipelines made");
             Ok((devices, resources, globals, pipelines))
         })();
         let (devices, resources, globals, pipelines) = match built {
@@ -624,6 +629,7 @@ impl D3D11Renderer {
     fn commit_new_swap_chain(&mut self) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         wait_until_idle(&devices.device, &devices.device_context);
+        crate::start_trace::mark("move detail: card idle");
         let swap_chain = self
             .resources
             .as_ref()
@@ -633,6 +639,7 @@ impl D3D11Renderer {
             .as_mut()
             .context("the window has no DirectComposition visual")?
             .replace_swap_chain(swap_chain)?;
+        crate::start_trace::mark("move detail: swap chain replaced");
         self.retired = None;
         self.commit_pending = false;
         crate::start_trace::mark("move: the new swap chain is shown");
@@ -670,7 +677,13 @@ impl D3D11Renderer {
         let started = std::time::Instant::now();
         let watching = crate::hybrid::watching_frames();
         self.render(scene, clear_color(background_appearance))?;
+        if self.commit_pending {
+            crate::start_trace::mark("move detail: frame rendered");
+        }
         self.present()?;
+        if self.commit_pending {
+            crate::start_trace::mark("move detail: frame presented");
+        }
         crate::start_trace::mark_once("first frame present returns");
         crate::hybrid::note_first_frame();
         self.frames_drawn += 1;
@@ -1275,6 +1288,7 @@ impl DirectXResources {
             RenderTargetKind::Offscreen => None,
         };
 
+        crate::start_trace::mark("resources detail: swap chain created");
         let (
             render_target,
             render_target_view,
@@ -1284,6 +1298,7 @@ impl DirectXResources {
         ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
 
         let frame_latency = swap_chain.as_ref().and_then(FrameLatency::new);
+        crate::start_trace::mark("resources detail: frame latency made");
         Ok(Self {
             swap_chain,
             frame_latency,
@@ -1416,19 +1431,24 @@ impl DirectComposition {
     /// of its own above the old one, which stays until that has been shown, and only then is it
     /// the window's one visual.
     fn replace_swap_chain(&mut self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        crate::start_trace::mark("commit detail: begins");
         unsafe {
             let next = self.comp_device.CreateVisual()?;
             next.SetContent(swap_chain)?;
+            crate::start_trace::mark("commit detail: visual set");
             self.comp_visual
                 .AddVisual(&next, true, None::<&IDCompositionVisual>)?;
             self.comp_device.Commit()?;
+            crate::start_trace::mark("commit detail: first commit sent");
             self.comp_device.WaitForCommitCompletion()?;
+            crate::start_trace::mark("commit detail: first commit done");
             // (a visual that has a parent cannot be a root: it is taken off the old one in the same
             // commit)
             self.comp_visual.RemoveVisual(&next)?;
             self.comp_target.SetRoot(&next)?;
             self.comp_device.Commit()?;
             self.comp_device.WaitForCommitCompletion()?;
+            crate::start_trace::mark("commit detail: second commit done");
             self.comp_visual = next;
         }
         Ok(())
@@ -1794,6 +1814,39 @@ fn wait_until_idle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
             return;
         }
         std::thread::sleep(Duration::from_micros(300));
+    }
+}
+
+/// Makes one small composition swap chain on `devices` and lets it go again, so that the first one
+/// a window makes is not the device's first.
+///
+/// The first composition swap chain of a Direct3D 11 device can take about a second on some
+/// drivers (measured on this project's NVIDIA RTX 3050 Ti laptop: 0.9 to 1.1 s for the first one,
+/// 30 to 70 ms for every one after it, and again about a second for the first one of a new
+/// device), while `D3D11Renderer::switch_devices` made it on the UI thread when the fast start
+/// moved the windows from WARP to the card: every window stood still for that second. The helper
+/// threads that make the card's devices (`EarlyDevices`, `DevicesBeingMade`) call this before
+/// they hand the devices over, so the move's own swap chain is one of the fast ones.
+///
+/// A swap chain that cannot be made here changes nothing: the renderer making it later reports
+/// the error as before.
+pub(crate) fn warm_up_composition_swap_chain(devices: &DirectXDevices) {
+    if devices.software {
+        return;
+    }
+    let started = std::time::Instant::now();
+    match create_swap_chain_for_composition(&devices.dxgi_factory, &devices.device, 1, 1) {
+        Ok(swap_chain) => {
+            drop(swap_chain);
+            crate::start_trace::mark("presentation warmed");
+            log::info!(
+                "the card's first swap chain was made ahead of the move ({} ms)",
+                started.elapsed().as_millis()
+            );
+        }
+        Err(err) => {
+            log::warn!("the card's first swap chain could not be warmed up: {err:#}");
+        }
     }
 }
 
