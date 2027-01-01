@@ -29,6 +29,7 @@ use windows::{
         Graphics::Gdi::*,
         System::{
             Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
+            Threading::*,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -1945,6 +1946,8 @@ struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
     /// The paths the application was last told the drag carries.
     RefCell<SmallVec<[PathBuf; 2]>>,
+    /// Whether `DragEnter` obtained its paths via the virtual-file reader rather than `CF_HDROP`.
+    Cell<bool>,
 );
 
 /// The `CF_HDROP` paths of a data object, or `None` when it offers none.
@@ -1996,6 +1999,293 @@ unsafe fn read_drag_paths(idata_obj: &IDataObject, fetch: bool) -> Option<SmallV
     crate::dnd_hint::read_virtual(idata_obj.as_raw(), fetch).map(SmallVec::from_vec)
 }
 
+/// Returns the source's `IDataObjectAsyncCapability` when it advertises async mode
+/// (`GetAsyncMode() == TRUE`).
+///
+/// # Safety
+///
+/// `idata_obj` must be a live data object, used on the thread that owns the drop target.
+unsafe fn async_capability(idata_obj: &IDataObject) -> Option<IDataObjectAsyncCapability> {
+    let cap: IDataObjectAsyncCapability = idata_obj.cast().ok()?;
+    // SAFETY: COM call on the drag's live data object on the UI STA thread.
+    unsafe { cap.GetAsyncMode().is_ok_and(|b| b.as_bool()) }.then_some(cap)
+}
+
+/// How `IDropTarget::Drop` should fetch the source's files (rustyfiles issue #7579).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropMode {
+    /// Read `IDataObject` synchronously on the UI thread (normal File Explorer / FileZilla / Nitro PDF drops).
+    Sync,
+    /// Source advertises `IDataObjectAsyncCapability::GetAsyncMode() == TRUE`: call `StartOperation`,
+    /// fetch on a background STA thread, return from `Drop` immediately, and call `EndOperation` on completion.
+    AsyncDeferred,
+    /// Delayed/virtual source without `IDataObjectAsyncCapability` (e.g. 7-Zip, non-async WinRAR,
+    /// classic Outlook): fetch on a background STA thread while pumping Win32 messages inside `Drop`,
+    /// returning only once `GetData` + `keep_dropped` + cleanup have finished so the source's
+    /// `DoDragDrop` does not clean up prematurely.
+    PumpedHelper,
+}
+
+/// Case-insensitive path prefix check on path components (no filesystem I/O).
+fn is_under_dir_ci(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let mut p_comps = path.components();
+    for d in dir.components() {
+        let Some(p) = p_comps.next() else {
+            return false;
+        };
+        if !p.as_os_str().eq_ignore_ascii_case(d.as_os_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `path` does not exist yet or is an empty directory (e.g. 7-Zip's reserved
+/// `%TEMP%\7zEC...` directory before `GetData` extracts into it). Only called for local `%TEMP%` paths.
+fn is_unpopulated_temp_path(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Err(_) => true,
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false),
+        Ok(_) => false,
+    }
+}
+
+/// Decides how `IDropTarget::Drop` should fetch the dropped files (rustyfiles issue #7579).
+///
+/// Normal File Explorer, FileZilla, and Nitro PDF drags carry existing absolute `CF_HDROP` paths
+/// with `is_virtual == false`, so they stay [`DropMode::Sync`] even when the shell data object
+/// advertises `IDataObjectAsyncCapability`. Delayed sources (virtual files, WinRAR's bare names,
+/// or unpopulated `%TEMP%` paths like 7-Zip's `7zEC...`) use [`DropMode::AsyncDeferred`] when the
+/// source offers `IDataObjectAsyncCapability`, or [`DropMode::PumpedHelper`] otherwise.
+fn choose_drop_mode_with(
+    enter_paths: &[PathBuf],
+    is_virtual: bool,
+    is_async: bool,
+    temp_dir: &std::path::Path,
+    is_unpopulated_temp: impl Fn(&std::path::Path) -> bool,
+) -> DropMode {
+    let is_delayed = is_virtual
+        || enter_paths
+            .iter()
+            .any(|p| !p.is_absolute() || (is_under_dir_ci(p, temp_dir) && is_unpopulated_temp(p)));
+    if !is_delayed {
+        DropMode::Sync
+    } else if is_async {
+        DropMode::AsyncDeferred
+    } else {
+        DropMode::PumpedHelper
+    }
+}
+
+fn choose_drop_mode(enter_paths: &[PathBuf], is_virtual: bool, is_async: bool) -> DropMode {
+    let temp_dir = std::env::temp_dir();
+    choose_drop_mode_with(
+        enter_paths,
+        is_virtual,
+        is_async,
+        &temp_dir,
+        is_unpopulated_temp_path,
+    )
+}
+
+/// RAII wrapper for a Win32 manual-reset Event handle shared between the UI thread and the
+/// background STA fetch thread in [`DropMode::PumpedHelper`].
+struct OwnedEvent(HANDLE);
+
+// SAFETY: Win32 Event kernel handles are safe to signal and wait on across threads.
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid handle created by `CreateEventW`.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct EventSignalGuard(Arc<OwnedEvent>);
+
+impl Drop for EventSignalGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0.0` is a valid Event handle kept alive by the `Arc`.
+        let _ = unsafe { SetEvent(self.0.0) };
+    }
+}
+
+thread_local! {
+    /// Guards against nested `IDropTarget::Drop` calls while `pump_until_event` is pumping Win32
+    /// messages on the UI thread for a [`DropMode::PumpedHelper`] drop.
+    static PUMPING_DROP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Pumps Win32 messages on the UI thread until `event` is signaled (or `WM_QUIT` arrives), keeping
+/// GPUI windows responsive while a non-async source extracts files on the background STA thread.
+///
+/// # Safety
+///
+/// `event` must be a valid Win32 Event handle kept alive for the duration of the call, called on
+/// the UI thread.
+unsafe fn pump_until_event(event: HANDLE) {
+    let handles = [event];
+    loop {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                // Re-post WM_QUIT so the outer platform loop exits cleanly, then stop pumping.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // SAFETY: `event` is a valid handle for the duration of the call.
+        let wait = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED {
+            return;
+        }
+    }
+}
+
+/// `CLSID_StdGlobalInterfaceTable` (`{00000323-0000-0000-C000-000000000046}`): standard COM
+/// Global Interface Table for cross-apartment marshaling of `IDataObject`.
+const CLSID_STD_GLOBAL_INTERFACE_TABLE: GUID = GUID::from_u128(0x0000_0323_0000_0000_c000_0000_0000_0046);
+
+/// Marshals `idata_obj` via the COM Global Interface Table to a background STA thread so blocking
+/// extraction/download (`GetData(CF_HDROP)` or virtual-file streaming) runs off the UI thread
+/// (rustyfiles issue #7579). When `async_cap` is present, calls `StartOperation` before returning
+/// from `Drop` and `EndOperation` on the background thread after `keep_dropped` has secured any
+/// temporary files. When `done_event` is provided ([`DropMode::PumpedHelper`]), signals it on
+/// completion (including on error or panic) after all COM objects and the GIT cookie are released.
+///
+/// # Safety
+///
+/// `idata_obj` must be a live data object on an OLE-initialized STA thread.
+unsafe fn start_deferred_fetch(
+    idata_obj: &IDataObject,
+    drop_effect: DROPEFFECT,
+    async_cap: Option<IDataObjectAsyncCapability>,
+    done_event: Option<Arc<OwnedEvent>>,
+) -> Option<crate::dnd_hint::DeferredDrop> {
+    // SAFETY: `IGlobalInterfaceTable` is a free-threaded in-proc COM singleton; registering
+    // `idata_obj` holds a COM reference across apartments until `RevokeInterfaceFromGlobal`.
+    let git: IGlobalInterfaceTable =
+        unsafe { CoCreateInstance(&CLSID_STD_GLOBAL_INTERFACE_TABLE, None, CLSCTX_INPROC_SERVER) }
+            .log_err()?;
+    let cookie = unsafe { git.RegisterInterfaceInGlobal(idata_obj, &IDataObject::IID) }.log_err()?;
+    let async_started = if let Some(cap) = &async_cap {
+        match unsafe { cap.StartOperation(None) } {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("async drop: StartOperation failed: {e}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let (tx, deferred) = crate::dnd_hint::DeferredDrop::pair();
+    let spawned = std::thread::Builder::new()
+        .name("gpui-async-drop".into())
+        .spawn(move || {
+            // Declared first so OleUninitialize runs after all COM objects and event signaling.
+            struct OleGuard(bool);
+            impl Drop for OleGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        // SAFETY: matched with OleInitialize(None) on this thread.
+                        unsafe { OleUninitialize() };
+                    }
+                }
+            }
+            // SAFETY: initializes an OLE STA on this dedicated background thread.
+            let _ole = OleGuard(unsafe { OleInitialize(None) }.is_ok());
+            // Signaled after `data`, `git_guard`, `git`, and `tx` drop (even on early return or panic).
+            let _done_signal = done_event.map(EventSignalGuard);
+
+            struct GitGuard {
+                git: IGlobalInterfaceTable,
+                cookie: u32,
+            }
+            impl Drop for GitGuard {
+                fn drop(&mut self) {
+                    // SAFETY: revokes the cookie registered by `start_deferred_fetch`.
+                    let _ = unsafe { self.git.RevokeInterfaceFromGlobal(self.cookie) };
+                }
+            }
+
+            // SAFETY: `IGlobalInterfaceTable` can be instantiated on any COM-initialized thread.
+            let Ok(git): windows::core::Result<IGlobalInterfaceTable> = (unsafe {
+                CoCreateInstance(&CLSID_STD_GLOBAL_INTERFACE_TABLE, None, CLSCTX_INPROC_SERVER)
+            }) else {
+                let _ = tx.send(None);
+                return;
+            };
+            let git_guard = GitGuard {
+                git: git.clone(),
+                cookie,
+            };
+            // SAFETY: unmarshals a thread-local proxy for the `IDataObject` registered in GIT;
+            // `GetInterfaceFromGlobal` AddRefs the returned pointer, which `IDataObject::from_raw` owns.
+            let mut raw = std::ptr::null_mut();
+            let data: IDataObject =
+                match unsafe { git.GetInterfaceFromGlobal(cookie, &IDataObject::IID, &mut raw) } {
+                    Ok(()) if !raw.is_null() => unsafe { IDataObject::from_raw(raw) },
+                    Ok(()) => {
+                        log::warn!("async drop: GIT returned null IDataObject");
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    Err(e) => {
+                        log::warn!("async drop: failed to unmarshal IDataObject: {e}");
+                        let _ = tx.send(None);
+                        return;
+                    }
+                };
+            // SAFETY: `data` is a live unmarshaled proxy on this STA thread.
+            // `keep_dropped` runs BEFORE `EndOperation` so temporary files (e.g. WinRAR's
+            // `%TEMP%\Rar$DRa...`) are hard-linked before the source is told it may delete them.
+            let paths = unsafe { read_drag_paths(&data, true) }
+                .map(|p| crate::dnd_hint::keep_dropped(p.into_vec()))
+                .filter(|p| !p.is_empty());
+            log::debug!(
+                "dnd Drop deferred fetch finished: async_started={async_started} count={}",
+                paths.as_ref().map_or(0, Vec::len)
+            );
+            if async_started
+                && let Ok(cap) = data.cast::<IDataObjectAsyncCapability>()
+            {
+                let (hr, effect) = if paths.is_some() {
+                    (S_OK, drop_effect.0)
+                } else {
+                    (E_FAIL, DROPEFFECT_NONE.0)
+                };
+                // SAFETY: matches the `StartOperation` call made on the UI thread.
+                let _ = unsafe { cap.EndOperation(hr, None, effect) };
+            }
+            drop(data);
+            drop(git_guard);
+            drop(git);
+            let _ = tx.send(paths);
+        });
+    if let Err(e) = spawned {
+        log::warn!("async drop: failed to spawn worker thread: {e}");
+        if async_started
+            && let Some(cap) = &async_cap
+        {
+            // SAFETY: matches the `StartOperation` call made above.
+            let _ = unsafe { cap.EndOperation(E_FAIL, None, DROPEFFECT_NONE.0) };
+        }
+        // SAFETY: revokes the cookie registered above.
+        let _ = unsafe { git.RevokeInterfaceFromGlobal(cookie) };
+        return None;
+    }
+    Some(deferred)
+}
+
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
         if let Some(mut func) = self.0.state.callbacks.input.take() {
@@ -2017,7 +2307,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if let Some(paths) = read_drag_paths(idata_obj, false) {
+            let entered = if let Some(paths) = read_hdrop_paths(idata_obj) {
+                self.2.set(false);
+                Some(paths)
+            } else if let Some(paths) = crate::dnd_hint::read_virtual(idata_obj.as_raw(), false) {
+                self.2.set(true);
+                Some(SmallVec::from_vec(paths))
+            } else {
+                self.2.set(false);
+                None
+            };
+            if let Some(paths) = entered {
                 // The effect the application chose, or the one the held keys ask for, as far as
                 // the source allows it (see dnd_hint.rs).
                 crate::dnd_hint::set_allowed(*pdweffect);
@@ -2089,6 +2389,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             self.0.resources.drop_target_helper.DragLeave().log_err();
         }
         DRAG_OVER.set(0);
+        self.2.set(false);
         crate::dnd_hint::clear_allowed();
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -2111,6 +2412,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // Such a drop is refused, as if the drag had left the window, and the log says so.
         if mouse_button_held() {
             log::warn!("a drop arrived while a mouse button is still down: it is not taken");
+            // SAFETY: the helper belongs to this UI thread, which is the caller's.
+            unsafe {
+                *pdweffect = DROPEFFECT_NONE;
+                self.0.resources.drop_target_helper.DragLeave().log_err();
+            }
+            DRAG_OVER.set(0);
+            crate::dnd_hint::clear_allowed();
+            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
+            return Ok(());
+        }
+        if PUMPING_DROP.get() {
+            log::warn!("a nested drop arrived while a previous non-async drop is still extracting: it is not taken");
             // SAFETY: the helper belongs to this UI thread, which is the caller's.
             unsafe {
                 *pdweffect = DROPEFFECT_NONE;
@@ -2144,30 +2457,96 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         );
         // Some sources hand out final paths only once the mouse button is up. WinRAR gives a bare
         // file name during `DragEnter` and extracts into `%TEMP%\Rar$DRa...` only when `CF_HDROP`
-        // is read at the drop, so the drop reads it again and, when the paths differ, tells the
-        // application the drag left and came back with the fresh ones. Dropping from WinRAR failed
-        // with "file not found" before. A drag whose paths do not change (File Explorer) is
-        // untouched. A drag of virtual files is written now: its files get their real paths here.
+        // is read at the drop; virtual-file and async sources also block while writing/downloading.
+        // When deferred drops are enabled, offload that blocking fetch to a background STA thread
+        // so the UI stays responsive (rustyfiles issue #7579), while dispatching `Submit` now so
+        // the application captures the exact drop destination and modifier keys at drop time.
+        let is_virtual = self.2.replace(false);
         // SAFETY: `idata_obj` is the drop's live data object, on the drop target's own thread.
-        let fresh = unsafe { read_drag_paths(idata_obj, true) };
-        // The application may keep files the source takes away once the drag is over: it gives the
-        // paths to go on with (see `dnd_hint::set_drop_keeper`).
-        let fresh =
-            fresh.map(|paths| SmallVec::from_vec(crate::dnd_hint::keep_dropped(paths.into_vec())));
-        if let Some(fresh) = fresh {
-            if *self.1.borrow() != fresh {
-                *self.1.borrow_mut() = fresh.clone();
-                self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
-                self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position,
-                    paths: ExternalPaths(fresh),
-                }));
+        let async_cap = unsafe { async_capability(idata_obj) };
+        let is_async = async_cap.is_some();
+        let enter_paths_snapshot = self.1.borrow().clone();
+        let mode = if crate::dnd_hint::deferred_enabled() {
+            choose_drop_mode(&enter_paths_snapshot, is_virtual, is_async)
+        } else {
+            DropMode::Sync
+        };
+        let mut pump_event: Option<Arc<OwnedEvent>> = None;
+        let deferred = match mode {
+            DropMode::Sync => None,
+            DropMode::AsyncDeferred => {
+                // SAFETY: `idata_obj` is live on this OLE-initialized UI STA thread.
+                unsafe { start_deferred_fetch(idata_obj, *pdweffect, async_cap, None) }
+            }
+            DropMode::PumpedHelper => {
+                // SAFETY: creates a manual-reset Win32 event for `pump_until_event`.
+                match unsafe { CreateEventW(None, true, false, None) }.log_err() {
+                    Some(handle) => {
+                        let ev = Arc::new(OwnedEvent(handle));
+                        // SAFETY: `idata_obj` is live on this OLE-initialized UI STA thread.
+                        let d = unsafe {
+                            start_deferred_fetch(idata_obj, *pdweffect, None, Some(ev.clone()))
+                        };
+                        if d.is_some() {
+                            pump_event = Some(ev);
+                        }
+                        d
+                    }
+                    None => None,
+                }
+            }
+        };
+        let mode_label = if deferred.is_none() {
+            "sync"
+        } else if pump_event.is_some() {
+            "pumped"
+        } else {
+            "async_deferred"
+        };
+        log::debug!(
+            "dnd Drop: is_async={is_async} is_virtual={is_virtual} mode={mode_label} enter_paths={enter_paths_snapshot:?}"
+        );
+        if let Some(deferred) = deferred {
+            crate::dnd_hint::set_deferred(deferred);
+        } else {
+            // Synchronous fallback (normal File Explorer / FileZilla / Nitro PDF drags, or when
+            // deferred drops are not enabled).
+            // SAFETY: `idata_obj` is the drop's live data object, on the drop target's own thread.
+            let fresh = unsafe { read_drag_paths(idata_obj, true) };
+            // The application may keep files the source takes away once the drag is over: it gives
+            // the paths to go on with (see `dnd_hint::set_drop_keeper`).
+            let fresh = fresh.map(|paths| {
+                SmallVec::from_vec(crate::dnd_hint::keep_dropped(paths.into_vec()))
+            });
+            if let Some(fresh) = fresh {
+                if *self.1.borrow() != fresh {
+                    *self.1.borrow_mut() = fresh.clone();
+                    self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
+                    self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position,
+                        paths: ExternalPaths(fresh),
+                    }));
+                }
             }
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Submit { position });
-        // The application reads `dnd_hint::allowed()` while it handles the drop, inside this call.
+        // The application reads `dnd_hint::allowed()` and `dnd_hint::take_deferred()` inside this call.
         self.handle_drag_drop(input);
+        crate::dnd_hint::clear_deferred();
         crate::dnd_hint::clear_allowed();
+
+        if let Some(ev) = pump_event {
+            struct PumpGuard;
+            impl Drop for PumpGuard {
+                fn drop(&mut self) {
+                    PUMPING_DROP.set(false);
+                }
+            }
+            PUMPING_DROP.set(true);
+            let _guard = PumpGuard;
+            // SAFETY: `ev` keeps the Win32 Event handle alive for the duration of the pump.
+            unsafe { pump_until_event(ev.0) };
+        }
 
         Ok(())
     }
@@ -2628,7 +3007,7 @@ pub(crate) unsafe fn revoke_drag_drop(hwnd: HWND) {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone(), RefCell::default());
+    let handler = WindowsDragDropHandler(window.clone(), RefCell::default(), Cell::new(false));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
@@ -2921,13 +3300,45 @@ mod tests {
     mod input;
 
     use super::{
-        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
+        CaptionButton, ClickState, DropMode, WindowBorderOffset, choose_drop_mode_with,
+        drop_files_global, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn choose_drop_mode_distinguishes_sync_async_and_pumped_sources() {
+        let temp = PathBuf::from(r"C:\Users\Alp\AppData\Local\Temp");
+        let abs = vec![PathBuf::from(r"C:\Users\Alp\Desktop\file.txt")];
+        let unc = vec![PathBuf::from(r"\\server\share\file.txt")];
+        let existing_temp = vec![PathBuf::from(r"C:\Users\Alp\AppData\Local\Temp\nitro\page.pdf")];
+        let missing_7z_temp = vec![PathBuf::from(r"C:\Users\Alp\AppData\Local\Temp\7zEC38B53DD")];
+        let winrar_bare = vec![PathBuf::from("archive_member.txt")];
+
+        // Normal File Explorer (even with GetAsyncMode() == true), UNC, and populated %TEMP% files stay Sync.
+        assert_eq!(choose_drop_mode_with(&abs, false, false, &temp, |_| false), DropMode::Sync);
+        assert_eq!(choose_drop_mode_with(&abs, false, true, &temp, |_| false), DropMode::Sync);
+        assert_eq!(
+            choose_drop_mode_with(&unc, false, true, &temp, |_| panic!("must not stat UNC paths")),
+            DropMode::Sync
+        );
+        assert_eq!(choose_drop_mode_with(&existing_temp, false, false, &temp, |_| false), DropMode::Sync);
+
+        // 7-Zip unpopulated %TEMP%\7zEC... with is_async=false -> PumpedHelper (does not return early from Drop).
+        assert_eq!(choose_drop_mode_with(&missing_7z_temp, false, false, &temp, |_| true), DropMode::PumpedHelper);
+        assert_eq!(choose_drop_mode_with(&missing_7z_temp, false, true, &temp, |_| true), DropMode::AsyncDeferred);
+
+        // WinRAR bare/relative name: PumpedHelper without async capability, AsyncDeferred with it.
+        assert_eq!(choose_drop_mode_with(&winrar_bare, false, false, &temp, |_| false), DropMode::PumpedHelper);
+        assert_eq!(choose_drop_mode_with(&winrar_bare, false, true, &temp, |_| false), DropMode::AsyncDeferred);
+
+        // Virtual files (Outlook / webview): AsyncDeferred with async capability, PumpedHelper without it.
+        assert_eq!(choose_drop_mode_with(&abs, true, true, &temp, |_| false), DropMode::AsyncDeferred);
+        assert_eq!(choose_drop_mode_with(&abs, true, false, &temp, |_| false), DropMode::PumpedHelper);
+    }
 
     #[test]
     fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {

@@ -162,6 +162,60 @@ pub(crate) fn keep_dropped(paths: Vec<std::path::PathBuf>) -> Vec<std::path::Pat
     }
 }
 
+/// A drop whose files are being fetched from the source on a background STA thread (rustyfiles
+/// issue #7579: WinRAR extracts only when `CF_HDROP` is read at the drop, and virtual-file / async
+/// sources download or stream on demand). Exposed via [`take_deferred`] while `FileDropEvent::Submit`
+/// runs so the application can capture the drop destination and modifier keys at drop time, then
+/// await the extracted paths off the interface thread.
+pub struct DeferredDrop {
+    rx: futures::channel::oneshot::Receiver<Option<Vec<std::path::PathBuf>>>,
+}
+
+impl DeferredDrop {
+    pub(crate) fn pair() -> (
+        futures::channel::oneshot::Sender<Option<Vec<std::path::PathBuf>>>,
+        Self,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        (tx, Self { rx })
+    }
+
+    /// Awaits the background fetch and returns the non-empty resolved paths, or `None` if the
+    /// source failed, was cancelled, or produced no files.
+    pub async fn wait(self) -> Option<Vec<std::path::PathBuf>> {
+        self.rx.await.ok().flatten().filter(|paths| !paths.is_empty())
+    }
+}
+
+static DEFERRED_ENABLED: AtomicBool = AtomicBool::new(false);
+static DEFERRED: parking_lot::Mutex<Option<DeferredDrop>> = parking_lot::Mutex::new(None);
+
+/// Opts the application into deferred drops: when a drag source needs a potentially blocking
+/// `GetData` at the drop (async sources, bare/relative `DragEnter` names like WinRAR, or virtual
+/// files), the drop target fetches the files on a background STA thread and exposes the pending
+/// result via [`take_deferred`] during `FileDropEvent::Submit`.
+pub fn enable_deferred_drops() {
+    DEFERRED_ENABLED.store(true, Ordering::Release);
+}
+
+pub(crate) fn deferred_enabled() -> bool {
+    DEFERRED_ENABLED.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_deferred(drop: DeferredDrop) {
+    *DEFERRED.lock() = Some(drop);
+}
+
+/// Takes the pending [`DeferredDrop`] for the drop currently being handled, if the source's files
+/// are being fetched in the background. Returns `None` for normal drops whose paths are ready.
+pub fn take_deferred() -> Option<DeferredDrop> {
+    DEFERRED.lock().take()
+}
+
+pub(crate) fn clear_deferred() {
+    DEFERRED.lock().take();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +291,40 @@ mod tests {
         assert_eq!(for_drop(DROPEFFECT(MOVE)).0, MOVE);
         assert_eq!(for_drop(DROPEFFECT(MOVE | LINK)).0, MOVE);
         assert_eq!(for_drop(DROPEFFECT(NONE)).0, COPY);
+    }
+
+    #[test]
+    fn deferred_drop_take_clear_and_wait() {
+        use std::path::PathBuf;
+        // One test exercises the global slot sequentially so parallel tests cannot race on it.
+        clear_deferred();
+        assert!(take_deferred().is_none());
+
+        let (tx, handle) = DeferredDrop::pair();
+        set_deferred(handle);
+        let taken = take_deferred().expect("deferred handle should be available");
+        assert!(take_deferred().is_none(), "second take must return None");
+        tx.send(Some(vec![PathBuf::from(r"C:\Temp\Rar$DRa0\file.txt")])).unwrap();
+        assert_eq!(
+            futures::executor::block_on(taken.wait()),
+            Some(vec![PathBuf::from(r"C:\Temp\Rar$DRa0\file.txt")])
+        );
+
+        let (tx, handle) = DeferredDrop::pair();
+        set_deferred(handle);
+        let taken = take_deferred().unwrap();
+        tx.send(Some(Vec::new())).unwrap();
+        assert_eq!(futures::executor::block_on(taken.wait()), None);
+
+        let (tx, handle) = DeferredDrop::pair();
+        set_deferred(handle);
+        let taken = take_deferred().unwrap();
+        drop(tx);
+        assert_eq!(futures::executor::block_on(taken.wait()), None);
+
+        let (_tx, handle) = DeferredDrop::pair();
+        set_deferred(handle);
+        clear_deferred();
+        assert!(take_deferred().is_none());
     }
 }
