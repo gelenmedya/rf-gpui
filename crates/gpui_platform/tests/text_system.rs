@@ -599,6 +599,55 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     Ok(())
 }
 
+/// Lines are broken in reading order, whichever way they are drawn: the first row holds the start
+/// of the text, and each row goes on where the one above it ended.
+#[test]
+fn wrapped_rows_follow_the_reading_order() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    for text in [
+        "هذا نص عربي طويل لاختبار التفاف الأسطر من اليمين إلى اليسار",
+        "افتح المجلد في one two three four five six seven eight ثم أغلقه مرة أخرى",
+        "one two three هذا نص عربي طويل لاختبار التفاف الأسطر four five six",
+    ] {
+        let runs = [TextRun {
+            len: text.len(),
+            font: Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+                ..font("IBM Plex Sans")
+            },
+            ..Default::default()
+        }];
+        for width in [px(90.), px(140.), px(200.)] {
+            let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+            let line = &lines[0];
+            assert!(line.row_count() > 1);
+            assert_visual_cluster_order(&line.unwrapped_layout);
+            let mut next = 0;
+            for row in line.rows() {
+                assert!(row.width() > Pixels::ZERO && row.width() <= width);
+                let mut indices = row
+                    .runs()
+                    .flat_map(|(_, glyphs)| glyphs)
+                    .map(|glyph| glyph.index)
+                    .collect::<Vec<_>>();
+                indices.sort_unstable();
+                let (first, last) = (indices[0], *indices.last().unwrap());
+                assert_eq!(first, next, "{text:?} at {width:?}");
+                let row_text = &text[first..];
+                assert!(
+                    first == 0 || text[..first].ends_with(' '),
+                    "{text:?} at {width:?} breaks inside a word before {row_text:?}"
+                );
+                next = last + text[last..].chars().next().unwrap().len_utf8();
+            }
+            assert_eq!(next, text.len(), "{text:?} at {width:?}");
+        }
+    }
+    Ok(())
+}
+
 /// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
 /// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
 /// follow it end up on its left, still reading left to right. Each case lists characters in the
