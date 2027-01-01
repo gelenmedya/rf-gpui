@@ -3,18 +3,23 @@ use crate::WindowsPlatform;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    PlatformInputHandler, Point, ScrollDelta, ScrollSource, TouchPhase, UTF16Selection, Window,
+    WindowBounds, point, px,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
+    Foundation::{E_INVALIDARG, E_NOTIMPL, LPARAM, POINT, RECT, WPARAM},
+    Graphics::{DirectManipulation::*, Gdi::ClientToScreen},
     UI::{
         Input::KeyboardAndMouse::{GetCapture, VK_F8},
         WindowsAndMessaging::*,
     },
 };
+use windows_core::Interface;
 
 #[test]
 fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
@@ -129,6 +134,194 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(axis.signum(), sign);
     }
     Ok(())
+}
+
+#[test]
+fn a_touchpad_scroll_tells_when_the_fingers_have_lifted() -> anyhow::Result<()> {
+    const READY: DIRECTMANIPULATION_STATUS = DIRECTMANIPULATION_READY;
+    const RUNNING: DIRECTMANIPULATION_STATUS = DIRECTMANIPULATION_RUNNING;
+    const INERTIA: DIRECTMANIPULATION_STATUS = DIRECTMANIPULATION_INERTIA;
+    use ScrollSource::{Momentum, Pointer};
+    use TouchPhase::{Ended, Moved, Started};
+
+    enum Step {
+        Status(DIRECTMANIPULATION_STATUS),
+        MovedTo(f32),
+    }
+    use Step::{MovedTo, Status};
+
+    // Direct Manipulation calls the handler like this on the UI thread when two
+    // fingers scroll sideways on a touchpad.
+    let scroll = |steps: Vec<Step>| {
+        with_custom_title_bar(move |window, hwnd, _, platform| -> anyhow::Result<Vec<_>> {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let direct_manipulation = &inner.state.direct_manipulation;
+            let handler: IDirectManipulationViewportEventHandler =
+                direct_manipulation.new_interaction_handler().cast()?;
+            let moved = windows_core::ComObject::new(MovedContent::default());
+            let content: IDirectManipulationContent = moved.to_interface();
+            let no_viewport = None::<&IDirectManipulationViewport>;
+            let mut status = READY;
+            for step in steps {
+                // SAFETY: The handler, the content and the window are live on this thread.
+                unsafe {
+                    match step {
+                        Status(next) => {
+                            handler.OnViewportStatusChanged(no_viewport, next, status)?;
+                            status = next;
+                        }
+                        MovedTo(x) => {
+                            moved.0.set(x * window.scale_factor());
+                            handler.OnContentUpdated(no_viewport, &content)?;
+                        }
+                    }
+                }
+            }
+            Ok(direct_manipulation
+                .drain_events()
+                .into_iter()
+                .map(|event| {
+                    let PlatformInput::Scroll(event) = event else {
+                        panic!("expected only scroll events")
+                    };
+                    let moved = f32::from(event.delta.pixel_delta(px(1.)).x).round();
+                    (event.touch_phase, moved, event.source)
+                })
+                .collect())
+        })?
+    };
+
+    let coasting = scroll(vec![
+        Status(RUNNING),
+        MovedTo(10.),
+        MovedTo(30.),
+        Status(INERTIA),
+        MovedTo(50.),
+        Status(READY),
+    ])?;
+    assert_eq!(
+        coasting,
+        [
+            (Started, 10., Pointer),
+            (Moved, 20., Pointer),
+            (Moved, 0., Momentum),
+            (Moved, 20., Momentum),
+            (Ended, 0., Momentum),
+        ]
+    );
+
+    let lifted_at_rest = scroll(vec![
+        Status(RUNNING),
+        MovedTo(10.),
+        Status(INERTIA),
+        Status(READY),
+    ])?;
+    assert_eq!(
+        lifted_at_rest,
+        [
+            (Started, 10., Pointer),
+            (Moved, 0., Momentum),
+            (Ended, 0., Momentum),
+        ]
+    );
+
+    let without_inertia = scroll(vec![Status(RUNNING), MovedTo(10.), Status(READY)])?;
+    assert_eq!(
+        without_inertia,
+        [(Started, 10., Pointer), (Ended, 0., Pointer)]
+    );
+
+    let lifted_before_the_first_report = scroll(vec![
+        Status(RUNNING),
+        Status(INERTIA),
+        MovedTo(10.),
+        MovedTo(20.),
+        Status(READY),
+    ])?;
+    assert_eq!(
+        lifted_before_the_first_report,
+        [
+            (Started, 10., Momentum),
+            (Moved, 10., Momentum),
+            (Ended, 0., Momentum),
+        ]
+    );
+
+    let caught = scroll(vec![
+        Status(RUNNING),
+        MovedTo(10.),
+        Status(INERTIA),
+        MovedTo(20.),
+        Status(RUNNING),
+        MovedTo(30.),
+        Status(READY),
+    ])?;
+    assert_eq!(
+        caught,
+        [
+            (Started, 10., Pointer),
+            (Moved, 0., Momentum),
+            (Moved, 10., Momentum),
+            (Ended, 0., Momentum),
+            (Started, 10., Pointer),
+            (Ended, 0., Pointer),
+        ]
+    );
+    Ok(())
+}
+
+/// Content that Direct Manipulation has moved sideways, in physical pixels.
+#[derive(Default)]
+#[windows_core::implement(IDirectManipulationContent)]
+struct MovedContent(Cell<f32>);
+
+impl IDirectManipulationContent_Impl for MovedContent_Impl {
+    fn GetContentTransform(&self, matrix: *mut f32, count: u32) -> windows_core::Result<()> {
+        if count != 6 {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: The caller passes room for `count` numbers.
+        unsafe {
+            matrix
+                .cast::<[f32; 6]>()
+                .write([1., 0., 0., 1., self.0.get(), 0.])
+        };
+        Ok(())
+    }
+    fn GetContentRect(&self) -> windows_core::Result<RECT> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetContentRect(&self, _: *const RECT) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetViewport(
+        &self,
+        _: *const windows_core::GUID,
+        _: *mut *mut core::ffi::c_void,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetTag(
+        &self,
+        _: *const windows_core::GUID,
+        _: *mut *mut core::ffi::c_void,
+        _: *mut u32,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetTag(
+        &self,
+        _: windows_core::Ref<'_, windows_core::IUnknown>,
+        _: u32,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetOutputTransform(&self, _: *mut f32, _: u32) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SyncContentTransform(&self, _: *const f32, _: u32) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
 }
 
 #[test]
