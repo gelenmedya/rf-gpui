@@ -32,6 +32,7 @@ mod wic;
 mod window;
 mod wrapper;
 
+pub use direct_write::GDI_TEXT;
 pub use platform::WindowsPlatform;
 pub use window::{KEEP_ACTIVE_LOOK, SMOOTH_SCROLL};
 
