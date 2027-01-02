@@ -84,6 +84,7 @@ mod focus;
 mod frame_records;
 mod image_atlas;
 mod native_view;
+mod paint_snapshot;
 mod prompts;
 mod replay;
 mod style;
@@ -100,6 +101,7 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
+pub use paint_snapshot::{PaintSnapshot, PaintTransform};
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -980,7 +982,7 @@ impl PrepaintCheckpoint {
 impl Frame {
     #[inline]
     pub(crate) fn push_layer(&mut self) {
-        if self.records.is_at_root() {
+        if self.records.streams_to_scene() {
             self.scene.push_layer();
         } else {
             self.records.push_layer();
@@ -989,7 +991,7 @@ impl Frame {
 
     #[inline]
     pub(crate) fn pop_layer(&mut self) {
-        if self.records.is_at_root() {
+        if self.records.streams_to_scene() {
             self.scene.pop_layer();
         } else {
             self.records.pop_layer();
@@ -998,7 +1000,7 @@ impl Frame {
 
     #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
-        if self.records.is_at_root() {
+        if self.records.streams_to_scene() {
             self.scene.insert_primitive(primitive);
         } else {
             self.records.insert_primitive(primitive);
@@ -1011,7 +1013,7 @@ impl Frame {
         sprite: MonochromeSprite,
         animation: SpriteAnimation,
     ) {
-        if self.records.is_at_root() {
+        if self.records.streams_to_scene() {
             self.scene.insert_animated_sprite(sprite, animation);
         } else {
             self.records.insert_animated_sprite(sprite, animation);
@@ -1271,6 +1273,8 @@ pub struct Window {
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
+    /// Counts the times glyph or SVG tiles left the atlas, which leaves a [`PaintSnapshot`] nothing to draw.
+    atlas_epoch: u64,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
@@ -2480,6 +2484,7 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
+            atlas_epoch: 0,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
@@ -4010,8 +4015,10 @@ impl Window {
             self.sprite_atlas.take_glyphs_invalidated();
             self.glyph_cache.clear();
             self.last_atlas_scale_factor = scale_factor;
+            self.atlas_epoch += 1;
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
+            self.atlas_epoch += 1;
         }
         self.draw_roots(cx);
 
@@ -4648,7 +4655,7 @@ impl Window {
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
         self.rendered_frame.records.end_record();
-        if self.rendered_frame.records.is_at_root() {
+        if self.rendered_frame.records.streams_to_scene() {
             self.rendered_frame
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
@@ -4742,7 +4749,7 @@ impl Window {
         paint_layouts: &mut (u64, Range<LineLayoutIndex>),
     ) {
         self.rendered_frame.records.reuse_paint(id);
-        if self.rendered_frame.records.is_at_root() {
+        if self.rendered_frame.records.streams_to_scene() {
             self.rendered_frame
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
@@ -5396,7 +5403,9 @@ impl Window {
             return;
         }
 
-        let plain_border = quad.corner_radii == Corners::default()
+        // (what is captured may be scaled, and only a border that knows its width keeps it then)
+        let plain_border = !self.rendered_frame.records.is_capturing()
+            && quad.corner_radii == Corners::default()
             && quad.border_style == BorderStyle::Solid
             && (!has_background || quad.border_color.is_opaque());
 

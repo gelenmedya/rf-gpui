@@ -112,6 +112,10 @@ impl WindowImageAtlasCache {
         });
     }
 
+    pub(super) fn resident_params(&self, key: ImageTileKey) -> Option<RenderImageParams> {
+        Some(self.resident_tiles.get(&key)?.params)
+    }
+
     fn svg_tile(
         &mut self,
         key: SvgRasterKey,

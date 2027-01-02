@@ -151,6 +151,13 @@ pub(crate) struct FrameRecordsCheckpoint {
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
 const MAX_RECORD_POOL: usize = 2048;
 
+/// A capture under way: its record, and how much of each list the record had when it began.
+struct OpenCapture {
+    record: FrameRecordId,
+    operations: usize,
+    images: usize,
+}
+
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
     records: SlotMap<FrameRecordId, FrameRecord>,
@@ -160,6 +167,7 @@ pub(crate) struct FrameRecords {
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
     open_layers: SmallVec<[(FrameRecordId, OpenLayer); 4]>,
+    captures: SmallVec<[OpenCapture; 2]>,
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
@@ -196,6 +204,7 @@ impl Default for FrameRecords {
             current: root,
             open: SmallVec::new(),
             open_layers: SmallVec::new(),
+            captures: SmallVec::new(),
             frame_generation: 0,
             tx_depth: 0,
             allocated_in_tx: Vec::new(),
@@ -231,6 +240,12 @@ impl FrameRecords {
     #[inline]
     pub(crate) fn is_at_root(&self) -> bool {
         self.current == self.root
+    }
+
+    /// Whether what is painted goes straight into the scene. A capture at the root keeps it back.
+    #[inline]
+    pub(crate) fn streams_to_scene(&self) -> bool {
+        self.is_at_root() && self.captures.is_empty()
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -445,6 +460,7 @@ impl FrameRecords {
         self.current = new_root;
         self.open.clear();
         self.open_layers.clear();
+        self.captures.clear();
         self.tx_depth = 0;
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
@@ -676,7 +692,7 @@ impl FrameRecords {
         if let Some(record) = self.records.get_mut(id) {
             record.painted = true;
         }
-        let is_root = self.is_at_root();
+        let is_root = self.streams_to_scene();
         let current = self.current;
         let parent = &mut self.records[current];
         let offset = parent.mouse_listeners.len() as u32;
@@ -766,6 +782,71 @@ impl FrameRecords {
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
+    }
+
+    /// Keeps back what the current record paints from here on, until [`Self::end_capture`].
+    pub(super) fn begin_capture(&mut self) {
+        let current = self.current;
+        // what is kept back is painted later, perhaps elsewhere: an open layer cannot count on it
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.invalidate();
+        }
+        let record = &self.records[current];
+        self.captures.push(OpenCapture {
+            record: current,
+            operations: record.paint_operations.len(),
+            images: self.painted_images.get(current).map_or(0, SmallVec::len),
+        });
+    }
+
+    pub(super) fn is_capturing(&self) -> bool {
+        !self.captures.is_empty()
+    }
+
+    /// Takes the operations painted since [`Self::begin_capture`], those of cached views in place, and
+    /// the images they show.
+    pub(super) fn end_capture(&mut self) -> (Vec<PaintOperation>, Vec<ImageTileKey>) {
+        let Some(capture) = self.captures.pop() else {
+            return Default::default();
+        };
+        debug_assert_eq!(capture.record, self.current);
+        let captured = self.records[capture.record]
+            .paint_operations
+            .split_off(capture.operations);
+        let mut operations = Vec::with_capacity(captured.len());
+        let mut images = self
+            .painted_images
+            .get(capture.record)
+            .map_or_else(Vec::new, |images| images[capture.images..].to_vec());
+        for operation in captured {
+            match operation {
+                PaintOperation::Child(child) => {
+                    self.copy_record(child, &mut operations, &mut images)
+                }
+                operation => operations.extend(operation.without_child()),
+            }
+        }
+        (operations, images)
+    }
+
+    fn copy_record(
+        &self,
+        id: FrameRecordId,
+        operations: &mut Vec<PaintOperation>,
+        images: &mut Vec<ImageTileKey>,
+    ) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        images.extend(self.painted_images.get(id).into_iter().flatten());
+        for operation in &record.paint_operations {
+            match operation {
+                PaintOperation::Child(child) => self.copy_record(*child, operations, images),
+                operation => operations.extend(operation.clone().without_child()),
+            }
+        }
     }
 
     pub(crate) fn push_layer(&mut self) {

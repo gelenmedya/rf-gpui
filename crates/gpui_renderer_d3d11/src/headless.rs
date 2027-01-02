@@ -495,6 +495,317 @@ mod tests {
         Ok(())
     }
 
+    /// Draws the frames of a window: whole ones, or, with `buffers`, only what each one changes, into
+    /// a buffer that is three frames old.
+    struct WindowFrames {
+        renderer: D3D11Renderer,
+        context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        buffers: Vec<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+        frame: usize,
+        drawn: Rc<std::cell::Cell<u64>>,
+    }
+
+    impl WindowFrames {
+        fn new(
+            size: Size<DevicePixels>,
+            partial: bool,
+            drawn: Rc<std::cell::Cell<u64>>,
+        ) -> Result<Self> {
+            let devices = DirectXDevices::create(true)?;
+            let mut renderer =
+                D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+            renderer.try_resize(size)?;
+            let target = renderer.render_target().context("no target")?;
+            let mut description =
+                windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the description is the target's own, of the same device.
+            let buffers = unsafe {
+                target.GetDesc(&mut description);
+                (0..if partial { 3 } else { 0 })
+                    .map(|_| {
+                        let mut buffer = None;
+                        devices
+                            .device
+                            .CreateTexture2D(&description, None, Some(&mut buffer))?;
+                        buffer.context("no texture")
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            Ok(Self {
+                renderer,
+                context: devices.device_context.clone(),
+                buffers,
+                frame: 0,
+                drawn,
+            })
+        }
+    }
+
+    impl PlatformHeadlessRenderer for WindowFrames {
+        fn render_scene_to_image(
+            &mut self,
+            scene: &Scene,
+            _: Size<DevicePixels>,
+        ) -> Result<gpui::BgraImage> {
+            if self.buffers.is_empty() {
+                self.renderer.render(scene, CLEAR_COLOR)?;
+            } else {
+                let target = self.renderer.render_target().context("no target")?;
+                let buffer = &self.buffers[self.frame % 3];
+                // SAFETY: the textures are of one device, size and format.
+                unsafe { self.context.CopyResource(&target, buffer) };
+                let drawn = self.renderer.render_as_next_buffer(scene, CLEAR_COLOR)?;
+                unsafe { self.context.CopyResource(buffer, &target) };
+                self.drawn.set(self.drawn.get() + u64::from(drawn));
+            }
+            self.frame += 1;
+            self.renderer
+                .read_render_target(gpui::WindowBackgroundAppearance::Opaque)
+        }
+
+        // (a frame counts once, when its picture is taken)
+        fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> Result<()> {
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+            self.renderer.sprite_atlas()
+        }
+    }
+
+    /// Paints one thing of every kind but text, which needs a font, around the middle of the window.
+    fn paint_some_of_everything(
+        window: &mut gpui::Window,
+        cx: &gpui::App,
+        image: &std::sync::Arc<gpui::RenderImage>,
+    ) {
+        use gpui::{Bounds, ContentMask, Corners, point, px, size};
+
+        let at = |x: f32, y: f32, width: f32, height: f32| {
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        };
+        let shadow = |inset| gpui::BoxShadow {
+            color: gpui::black(),
+            offset: point(px(1.), px(2.)),
+            blur_radius: px(4.),
+            spread_radius: px(0.),
+            inset,
+        };
+        let (card, round) = (at(50.3, 40.6, 60., 40.), Corners::all(px(7.)));
+        window.paint_drop_shadows(card, round, &[shadow(false)]);
+        window.paint_quad(
+            gpui::fill(card, gpui::blue())
+                .corner_radii(round)
+                .border_widths(px(1.))
+                .border_color(gpui::red()),
+        );
+        window.paint_inset_shadows(card, round, &[shadow(true)]);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: at(54., 44., 20., 14.),
+            }),
+            |window| window.paint_quad(gpui::fill(at(50., 40., 40., 40.), gpui::green())),
+        );
+        for (y, wavy) in [(62., false), (66., true)] {
+            window.paint_underline(
+                point(px(54.), px(y)),
+                px(30.),
+                &gpui::UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(gpui::white()),
+                    wavy,
+                },
+            );
+        }
+        for mut path in [
+            gpui::PathBuilder::fill(),
+            gpui::PathBuilder::stroke(px(1.5)),
+        ] {
+            path.move_to(point(px(78.), px(70.)));
+            path.curve_to(point(px(116.), px(64.)), point(px(96.), px(20.)));
+            path.line_to(point(px(90.), px(88.)));
+            path.close();
+            window.paint_path(path.build().unwrap(), gpui::hsla(0.15, 0.9, 0.5, 0.6));
+        }
+        let picture = at(76., 46., 12., 12.);
+        window
+            .paint_image(
+                picture,
+                picture,
+                Corners::all(px(3.)),
+                image.clone(),
+                0,
+                false,
+            )
+            .unwrap();
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8L4 8z"/></svg>"#;
+        let center = point(px(98.), px(50.)).scale(window.scale_factor());
+        let turned = gpui::TransformationMatrix::unit()
+            .translate(center)
+            .rotate(gpui::radians(0.6))
+            .translate(point(-center.x, -center.y));
+        for (x, transformation) in [(58., gpui::TransformationMatrix::unit()), (92., turned)] {
+            window
+                .paint_svg(
+                    at(x, 44., 12., 12.),
+                    "triangle".into(),
+                    Some(svg),
+                    transformation,
+                    gpui::white(),
+                    cx,
+                )
+                .unwrap();
+        }
+    }
+
+    type Transform = std::cell::Cell<Option<gpui::PaintTransform>>;
+
+    struct Zoomed(Rc<Transform>, std::sync::Arc<gpui::RenderImage>);
+
+    impl gpui::Render for Zoomed {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::Styled as _;
+
+            let (transform, image) = (self.0.get(), self.1.clone());
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.paint_quad(gpui::fill(bounds, gpui::white()));
+                    if let Some(transform) = transform {
+                        let paint = |window: &mut gpui::Window| {
+                            paint_some_of_everything(window, cx, &image)
+                        };
+                        let region = window.capture_paint(paint).1;
+                        assert!(window.paint_snapshot(&region, transform));
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    /// The pictures of a window whose region goes through `steps`, and how many pixels were drawn.
+    fn frames_of(
+        steps: &[Option<gpui::PaintTransform>],
+        partial: bool,
+    ) -> Result<(Vec<gpui::BgraImage>, u64)> {
+        use gpui::{AppContext as _, px};
+
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        // (a test window has two device pixels to one)
+        let mut cx = gpui::TestAppContext::builder()
+            .with_renderer_factory({
+                let drawn = drawn.clone();
+                move || {
+                    let frames = WindowFrames::new(device_size(320, 240), partial, drawn.clone())?;
+                    Ok(Some(Box::new(frames)))
+                }
+            })
+            .build();
+        let transform = Rc::new(Transform::new(None));
+        let pixels = (0..8 * 8)
+            .flat_map(|at| [at * 4, 255 - at * 4, 90, 255])
+            .collect();
+        let image = gpui::ImageFrame::from_bgra(8, 8, pixels, std::time::Duration::ZERO)?;
+        let image = std::sync::Arc::new(gpui::RenderImage::from_frames([image]));
+        let window = cx.open_headless_window(gpui::size(px(160.), px(120.)), {
+            let transform = transform.clone();
+            move |_, cx| cx.new(|_| Zoomed(transform, image))
+        })?;
+        let pictures = steps
+            .iter()
+            .map(|&step| {
+                transform.set(step);
+                cx.update_window(window.into(), |_, window, _| window.refresh())?;
+                cx.capture_screenshot(window.into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        cx.quit();
+        cx.run_until_parked();
+        Ok((pictures, drawn.get()))
+    }
+
+    /// A region that zooms, moves, fades, stays and goes ([`gpui::Window::paint_snapshot`]), in frames
+    /// that draw only what they change: each has to be the one that drawing everything gives.
+    #[test]
+    fn a_transformed_region_is_the_same_when_only_what_changed_is_drawn() -> Result<()> {
+        use gpui::{PaintTransform, point, px};
+
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) % u64::from(below)) as f32
+        };
+        let middle = PaintTransform {
+            origin: point(px(80.), px(60.)),
+            ..Default::default()
+        };
+        // a zoom in and out, as a folder opens, then anything after anything
+        let mut steps: Vec<_> = (0..40)
+            .map(|step| {
+                let scale = 0.35 + step as f32 * 0.04;
+                let opacity = (step as f32 / 20.).min(1.);
+                Some(PaintTransform {
+                    scale,
+                    opacity,
+                    ..middle
+                })
+            })
+            .collect();
+        for _ in 0..120 {
+            let last = *steps.last().unwrap();
+            let mut next = last.unwrap_or(middle);
+            steps.push(match random(7) as u32 {
+                0 => None,
+                1 => last,
+                2 => {
+                    next.opacity = random(11) / 10.;
+                    Some(next)
+                }
+                3 => {
+                    next.offset = point(px(random(120) - 60.), px(random(90) - 45.));
+                    Some(next)
+                }
+                4 => {
+                    next.scale = 1.;
+                    Some(next)
+                }
+                _ => {
+                    next.scale = 0.1 + random(250) / 100.;
+                    next.origin = point(px(random(160)), px(random(120)));
+                    Some(next)
+                }
+            });
+        }
+
+        let (wanted, _) = frames_of(&steps, false)?;
+        let (got, drawn) = frames_of(&steps, true)?;
+        for (frame, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
+            let wrong = got
+                .pixels()
+                .iter()
+                .zip(wanted.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                wrong, 0,
+                "frame {frame}: {wrong} pixels differ, {:?}",
+                steps[frame]
+            );
+        }
+        let all = steps.len() as u64 * 320 * 240;
+        assert!(drawn < all * 9 / 10, "{drawn} of {all} pixels were drawn");
+        // (the region is there to see)
+        assert_ne!(wanted[30].pixels(), wanted[39].pixels());
+        Ok(())
+    }
+
     #[test]
     fn a_scene_is_drawn_on_the_software_rasterizer() -> Result<()> {
         let devices = DirectXDevices::create(true)?;

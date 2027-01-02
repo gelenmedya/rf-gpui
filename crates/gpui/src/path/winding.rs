@@ -87,6 +87,42 @@ impl PathTiles {
         &self.curves
     }
 
+    /// The same tiles and curves with every position at `position * scale + offset`.
+    pub(crate) fn mapped(&self, scale: f32, offset: Point<ScaledPixels>) -> Self {
+        let vector = |p: Point<f32>| point(p.x * scale, p.y * scale);
+        let place = |p: Point<f32>| point(p.x * scale + offset.x.0, p.y * scale + offset.y.0);
+        let device = |p: Point<ScaledPixels>| place(point(p.x.0, p.y.0)).map(ScaledPixels);
+        Self {
+            bounds: Bounds::from_corners(
+                device(self.bounds.origin),
+                device(self.bounds.bottom_right()),
+            ),
+            tiles: self
+                .tiles
+                .iter()
+                .map(|tile| PathTile {
+                    top_left: place(tile.top_left),
+                    bottom_right: place(tile.bottom_right),
+                    reference: place(tile.reference),
+                    curves_top_left: place(tile.curves_top_left),
+                    curves_bottom_right: place(tile.curves_bottom_right),
+                    ..*tile
+                })
+                .collect(),
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: place(curve.p0),
+                    p1: place(curve.p1),
+                    a: vector(curve.a),
+                    b: vector(curve.b),
+                    ..*curve
+                })
+                .collect(),
+        }
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {

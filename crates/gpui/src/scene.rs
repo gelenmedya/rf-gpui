@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    Pixels, Point, ScaledPixels, Size, TimedTransformation, TransformationMatrix, path::PathTiles,
+    point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -585,6 +586,21 @@ pub(crate) enum PaintOperation<C = ()> {
     Child(C),
 }
 
+impl<C> PaintOperation<C> {
+    /// The operation on its own, away from its record. A layer's bounds are found anew when it is painted.
+    pub(crate) fn without_child(self) -> Option<PaintOperation> {
+        Some(match self {
+            Self::Primitive(primitive) => PaintOperation::Primitive(primitive),
+            Self::AnimatedSprite(sprite, animation) => {
+                PaintOperation::AnimatedSprite(sprite, animation)
+            }
+            Self::StartLayer | Self::FlatLayer(_) => PaintOperation::StartLayer,
+            Self::EndLayer => PaintOperation::EndLayer,
+            Self::Child(_) => return None,
+        })
+    }
+}
+
 /// Tracks an open `StartLayer` while recording paint operations so non-nested
 /// layers collapse to [`PaintOperation::FlatLayer`] in O(1) on `pop_layer`
 /// without re-scanning recorded primitives.
@@ -657,6 +673,152 @@ impl OpenLayer {
     }
 }
 
+/// Where [`crate::Window::paint_snapshot`] puts a primitive, in device pixels: every position
+/// becomes `position * scale + offset`.
+pub(crate) struct PaintMap {
+    pub(crate) scale: f32,
+    pub(crate) offset: Point<ScaledPixels>,
+    pub(crate) opacity: f32,
+    pub(crate) clip: Bounds<ScaledPixels>,
+}
+
+impl PaintMap {
+    fn bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: bounds.origin.x * self.scale + self.offset.x,
+                y: bounds.origin.y * self.scale + self.offset.y,
+            },
+            size: bounds.size.map(|value| value * self.scale),
+        }
+    }
+
+    /// The bounds with every edge on a whole device pixel, as [`crate::Window::paint_quad`] puts them.
+    /// Between pixels a thin line would flicker while it moves. What had a size keeps one pixel of it.
+    fn snapped_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let mapped = self.bounds(bounds);
+        let edges = |start: ScaledPixels, end: ScaledPixels, size: ScaledPixels| {
+            let start = start.round();
+            let least = if size.0 > 0.0 { 1.0 } else { 0.0 };
+            (start, end.round().max(start + ScaledPixels(least)))
+        };
+        let (left, right) = edges(mapped.left(), mapped.right(), bounds.size.width);
+        let (top, bottom) = edges(mapped.top(), mapped.bottom(), bounds.size.height);
+        Bounds::from_corners(point(left, top), point(right, bottom))
+    }
+
+    /// [`Self::snapped_bounds`] for what is drawn: a thin line also keeps its thickness, which rounding
+    /// its two edges apart would change from step to step. It is measured from its far edge: what is
+    /// painted after it, such as the next row, begins there and would cover it one pixel further.
+    fn drawn_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        const THIN: ScaledPixels = ScaledPixels(4.0);
+        let mapped = self.bounds(bounds);
+        let mut drawn = self.snapped_bounds(bounds);
+        if bounds.size.width <= THIN {
+            drawn.size.width = self.stroke(bounds.size.width);
+            drawn.origin.x = mapped.right().round() - drawn.size.width;
+        }
+        if bounds.size.height <= THIN {
+            drawn.size.height = self.stroke(bounds.size.height);
+            drawn.origin.y = mapped.bottom().round() - drawn.size.height;
+        }
+        drawn
+    }
+
+    fn mask(&self, mask: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.snapped_bounds(mask.bounds).intersect(&self.clip),
+        }
+    }
+
+    /// The mask of something whose bounds were `from` and are now `to`. A line at the edge of its mask
+    /// can be rounded to the pixel beside it: a mask that held all of it still does, and one that showed
+    /// a part of it still shows a pixel. And a border is drawn through masks about as thin as itself:
+    /// one just past the far edge is moved back onto it.
+    fn drawn_mask(
+        &self,
+        mask: ContentMask<ScaledPixels>,
+        from: Bounds<ScaledPixels>,
+        to: Bounds<ScaledPixels>,
+    ) -> ContentMask<ScaledPixels> {
+        let mask = mask.bounds;
+        if mask.intersect(&from).is_empty() {
+            return self.mask(ContentMask { bounds: mask });
+        }
+        let snapped = self.snapped_bounds(mask);
+        let one = ScaledPixels(1.0);
+        let edges = |held: bool, (start, end), (to_start, to_end): (ScaledPixels, ScaledPixels)| {
+            if held {
+                (to_start.min(start), to_end.max(end))
+            } else {
+                let moved = start.min(to_end - one);
+                (moved, (moved + (end - start)).max(to_start + one))
+            }
+        };
+        let (left, right) = edges(
+            mask.left() <= from.left() && mask.right() >= from.right(),
+            (snapped.left(), snapped.right()),
+            (to.left(), to.right()),
+        );
+        let (top, bottom) = edges(
+            mask.top() <= from.top() && mask.bottom() >= from.bottom(),
+            (snapped.top(), snapped.bottom()),
+            (to.top(), to.bottom()),
+        );
+        ContentMask {
+            bounds: Bounds::from_corners(point(left, top), point(right, bottom))
+                .intersect(&self.clip),
+        }
+    }
+
+    /// A stroke in whole device pixels that does not disappear.
+    fn stroke(&self, width: ScaledPixels) -> ScaledPixels {
+        if width.0 > 0.0 {
+            ScaledPixels((width.0 * self.scale).round().max(1.0))
+        } else {
+            width
+        }
+    }
+
+    fn corners(&self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        corners.map(|radius| *radius * self.scale)
+    }
+
+    /// Radii that fitted into `from` also fit into `to`, as in [`crate::Window::paint_quad`].
+    fn drawn_corners(
+        &self,
+        corners: Corners<ScaledPixels>,
+        from: Size<ScaledPixels>,
+        to: Size<ScaledPixels>,
+    ) -> Corners<ScaledPixels> {
+        let (max, drawn_max) = (
+            from.width.min(from.height) / 2.,
+            to.width.min(to.height) / 2.,
+        );
+        corners.map(|radius| {
+            let scaled = *radius * self.scale;
+            if *radius <= max {
+                scaled.min(drawn_max)
+            } else {
+                scaled
+            }
+        })
+    }
+
+    /// A sprite with a transformation of its own keeps its bounds and gets this one on top.
+    fn sprite(&self, bounds: &mut Bounds<ScaledPixels>, transformation: &mut TransformationMatrix) {
+        if *transformation == TransformationMatrix::unit() {
+            *bounds = self.bounds(*bounds);
+        } else {
+            *transformation = TransformationMatrix {
+                rotation_scale: [[self.scale, 0.0], [0.0, self.scale]],
+                translation: [self.offset.x.0, self.offset.y.0],
+            }
+            .compose(*transformation);
+        }
+    }
+}
+
 #[derive(Clone)]
 #[expect(missing_docs)]
 pub enum Primitive {
@@ -684,6 +846,62 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+        }
+    }
+
+    /// Moves, scales and fades the primitive. A native view is not ours to draw and stays.
+    pub(crate) fn map_paint(&mut self, map: &PaintMap) {
+        match self {
+            Primitive::Shadow(shadow) => {
+                shadow.blur_radius = shadow.blur_radius * map.scale;
+                shadow.bounds = map.bounds(shadow.bounds);
+                shadow.corner_radii = map.corners(shadow.corner_radii);
+                shadow.content_mask = map.mask(shadow.content_mask);
+                shadow.color = shadow.color.opacity(map.opacity);
+                shadow.shape_bounds = map.bounds(shadow.shape_bounds);
+                shadow.shape_corner_radii = map.corners(shadow.shape_corner_radii);
+            }
+            Primitive::Quad(quad) => {
+                let bounds = map.drawn_bounds(quad.bounds);
+                quad.content_mask = map.drawn_mask(quad.content_mask, quad.bounds, bounds);
+                quad.corner_radii =
+                    map.drawn_corners(quad.corner_radii, quad.bounds.size, bounds.size);
+                quad.bounds = bounds;
+                quad.background = quad.background.opacity(map.opacity);
+                quad.border_color = quad.border_color.opacity(map.opacity);
+                quad.border_widths = quad.border_widths.map(|width| map.stroke(*width));
+            }
+            Primitive::Path(path) => path.map_paint(map),
+            Primitive::Underline(underline) => {
+                underline.wave_thickness = underline.wave_thickness * map.scale;
+                let bounds = map.drawn_bounds(underline.bounds);
+                underline.content_mask =
+                    map.drawn_mask(underline.content_mask, underline.bounds, bounds);
+                underline.bounds = bounds;
+                underline.color = underline.color.opacity(map.opacity);
+                underline.thickness = underline.thickness * map.scale;
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                map.sprite(&mut sprite.bounds, &mut sprite.transformation);
+                sprite.content_mask = map.mask(sprite.content_mask);
+                sprite.color = sprite.color.opacity(map.opacity);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                map.sprite(&mut sprite.bounds, &mut sprite.transformation);
+                sprite.content_mask = map.mask(sprite.content_mask);
+                sprite.color = sprite.color.opacity(map.opacity);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                sprite.bounds = map.bounds(sprite.bounds);
+                sprite.content_mask = map.mask(sprite.content_mask);
+                sprite.corner_radii = map.corners(sprite.corner_radii);
+                sprite.opacity *= map.opacity.clamp(0.0, 1.0);
+            }
+            Primitive::Surface(surface) => {
+                surface.bounds = map.bounds(surface.bounds);
+                surface.content_mask = map.mask(surface.content_mask);
+            }
+            Primitive::NativeView(_) => {}
         }
     }
 
@@ -1364,6 +1582,18 @@ impl PaintedPath {
     }
 }
 
+impl PaintedPath {
+    /// The curves are listed per tile with a margin of half a device pixel, which shrinks with a scale
+    /// below 1: an edge can then lose a trace of its antialiasing, not its shape.
+    fn map_paint(&mut self, map: &PaintMap) {
+        self.bounds = map.bounds(self.bounds);
+        self.tiles = Rc::new(self.tiles.mapped(map.scale, map.offset));
+        self.paint.bounds = map.bounds(self.paint.bounds);
+        self.paint.content_mask = map.mask(self.paint.content_mask);
+        self.paint.color = self.paint.color.opacity(map.opacity);
+    }
+}
+
 impl From<PaintedPath> for Primitive {
     fn from(path: PaintedPath) -> Self {
         Primitive::Path(path)
@@ -1379,6 +1609,93 @@ mod tests {
         Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(0.)),
             size: size(ScaledPixels(10.), ScaledPixels(10.)),
+        }
+    }
+
+    /// The steps of a zoom, with the content in another place at each.
+    fn zoom_steps() -> impl Iterator<Item = (usize, PaintMap)> {
+        (0..20_000).map(|step| {
+            let map = PaintMap {
+                scale: 0.3 + (step % 97) as f32 * 0.009,
+                offset: point(ScaledPixels(step as f32 * 0.0173), ScaledPixels(-3.45)),
+                opacity: 1.,
+                clip: Bounds {
+                    origin: point(ScaledPixels(-1000.), ScaledPixels(-1000.)),
+                    size: size(ScaledPixels(3000.), ScaledPixels(3000.)),
+                },
+            };
+            (step, map)
+        })
+    }
+
+    fn upright_line(start: f32, width: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(start), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(10.)),
+        }
+    }
+
+    #[test]
+    fn a_line_in_its_mask_keeps_its_thickness_and_place_at_every_scale() {
+        for (step, map) in zoom_steps() {
+            let mask = ContentMask { bounds: square(0.) };
+            for width in [1., 2., 3., 4.] {
+                let expected = (width * map.scale).round().max(1.);
+                for start in [0., 5., 10. - width] {
+                    let line = upright_line(start, width);
+                    let drawn = map.drawn_bounds(line);
+                    let seen = drawn.intersect(&map.drawn_mask(mask, line, drawn).bounds);
+                    assert_eq!(
+                        seen.size.width.0, expected,
+                        "{width} at {start}, step {step}"
+                    );
+                    // what is painted next begins where the line ended
+                    let next = map.drawn_bounds(square(start + width));
+                    assert!(
+                        seen.right() <= next.left(),
+                        "{width} at {start}, step {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_its_mask_shows_one_pixel_of_stays_in_sight() {
+        for (step, map) in zoom_steps() {
+            let mask = ContentMask { bounds: square(0.) };
+            for width in [2., 3., 4.] {
+                for start in [1. - width, 9.] {
+                    let line = upright_line(start, width);
+                    let drawn = map.drawn_bounds(line);
+                    let seen = drawn.intersect(&map.drawn_mask(mask, line, drawn).bounds);
+                    assert!(!seen.is_empty(), "{width} at {start}, step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_underline_at_the_edge_of_its_mask_keeps_its_thickness() {
+        for (step, map) in zoom_steps() {
+            for width in [1., 2.] {
+                for start in [0., 10. - width] {
+                    let mut primitive = Primitive::Underline(Underline {
+                        bounds: upright_line(start, width),
+                        ..underline(0.)
+                    });
+                    primitive.map_paint(&map);
+                    let Primitive::Underline(drawn) = primitive else {
+                        unreachable!()
+                    };
+                    let seen = drawn.bounds.intersect(&drawn.content_mask.bounds);
+                    let expected = (width * map.scale).round().max(1.);
+                    assert_eq!(
+                        seen.size.width.0, expected,
+                        "{width} at {start}, step {step}"
+                    );
+                }
+            }
         }
     }
 
