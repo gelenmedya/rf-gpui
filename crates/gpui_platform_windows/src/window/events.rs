@@ -154,6 +154,10 @@ impl WindowsWindowInner {
                 crate::reentry::keep(handle, msg, wparam, lparam);
                 return Some(0);
             }
+            if msg == WM_APPCOMMAND && browser_command_key(handle, lparam).is_some() {
+                crate::reentry::keep(handle, msg, wparam, lparam);
+                return Some(1);
+            }
             // Made again from its key when the key comes back: see `reentry::is_char_message`.
             if crate::reentry::is_char_message(msg) {
                 return Some(0);
@@ -240,6 +244,7 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+            WM_APPCOMMAND => self.handle_app_command_msg(handle, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
@@ -608,6 +613,26 @@ impl WindowsWindowInner {
         };
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// The browser's Back and Forward commands are given to the app as the keys of the same name.
+    /// One the app does not use goes on to `DefWindowProc`, which offers it to the parent and the shell.
+    fn handle_app_command_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let key = browser_command_key(handle, lparam)?;
+        let input = PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: current_modifiers(),
+                key: key.into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let handled = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| !func(input).propagate)?;
+        handled.then_some(1)
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
@@ -2322,6 +2347,39 @@ impl Drop for ImeContext {
             ImmReleaseContext(self.hwnd, self.himc).ok().log_err();
         }
     }
+}
+
+/// The key that stands for the command of a `WM_APPCOMMAND`, for the commands given to the app.
+/// `None` also for the command of a key that is about to arrive itself.
+fn browser_command_key(handle: HWND, lparam: LPARAM) -> Option<&'static str> {
+    // `GET_APPCOMMAND_LPARAM`: the top four bits of the word say which device it came from.
+    let (virtual_key, key) = match APPCOMMAND_ID(u32::from(lparam.hiword() & 0x0FFF)) {
+        APPCOMMAND_BROWSER_BACKWARD => (VK_BROWSER_BACK, "back"),
+        APPCOMMAND_BROWSER_FORWARD => (VK_BROWSER_FORWARD, "forward"),
+        _ => return None,
+    };
+    (!key_press_is_waiting(handle, virtual_key)).then_some(key)
+}
+
+/// Whether a press of `virtual_key` is the next key in the queue. Windows posts the command of a key on
+/// the keyboard just before its `WM_KEYDOWN`, whatever the app answers to either, so one press would
+/// count twice (measured on Windows 11: the press was there for each of 100 taps).
+fn key_press_is_waiting(handle: HWND, virtual_key: VIRTUAL_KEY) -> bool {
+    [WM_KEYDOWN, WM_SYSKEYDOWN].into_iter().any(|message| {
+        let mut next = MSG::default();
+        // SAFETY: `next` is writable and the message stays in this thread's queue. Only input and
+        // posted messages are looked at, so no sent message is dispatched from in here.
+        let found = unsafe {
+            PeekMessageW(
+                &mut next,
+                Some(handle),
+                message,
+                message,
+                PM_NOREMOVE | PM_QS_INPUT | PM_QS_POSTMESSAGE,
+            )
+        };
+        found.as_bool() && next.wParam.loword() == virtual_key.0
+    })
 }
 
 fn handle_key_event<F>(
