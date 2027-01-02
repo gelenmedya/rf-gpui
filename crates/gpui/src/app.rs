@@ -1028,6 +1028,7 @@ pub struct App {
     #[cfg(any(test, feature = "test-support", debug_assertions))]
     name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    pub(crate) corner_radius_scale: Rc<Cell<f32>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) cursor_hide_mode: CursorHideMode,
@@ -1095,6 +1096,7 @@ impl App {
                 platform: platform.clone(),
                 resources,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
+                corner_radius_scale: Rc::new(Cell::new(1.)),
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 drag: DragState::default(),
@@ -2022,6 +2024,24 @@ impl App {
     /// Returns the current text rendering mode for the application.
     pub fn text_rendering_mode(&self) -> TextRenderingMode {
         self.text_rendering_mode.get()
+    }
+
+    /// Scales how round the corners of every quad, shadow and image are painted, in all windows:
+    /// from 1, the default, which paints each radius as its element asks, down to 0, which makes
+    /// every corner square. Values outside that range are clamped to it, and NaN counts as 1. A
+    /// radius larger than half the element's shorter side counts as that half, so a pill gets less
+    /// round too. A full circle has no corners and stays one. A window can have a scale of its own
+    /// ([`Window::set_corner_radius_scale`]).
+    pub fn set_corner_radius_scale(&mut self, scale: f32) {
+        let scale = crate::window::valid_corner_radius_scale(scale);
+        if self.corner_radius_scale.replace(scale) != scale {
+            self.refresh_windows();
+        }
+    }
+
+    /// Returns the scale set with [`App::set_corner_radius_scale`].
+    pub fn corner_radius_scale(&self) -> f32 {
+        self.corner_radius_scale.get()
     }
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
