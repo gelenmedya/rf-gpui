@@ -10,8 +10,12 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use windows::Win32::{
     Foundation::{LPARAM, POINT, WPARAM},
     Graphics::Gdi::ClientToScreen,
+    System::SystemServices::{
+        APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD, APPCOMMAND_BROWSER_REFRESH,
+        APPCOMMAND_ID,
+    },
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, VK_F8},
+        Input::KeyboardAndMouse::{GetCapture, VK_BROWSER_BACK, VK_F8},
         WindowsAndMessaging::*,
     },
 };
@@ -50,6 +54,89 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
         matches!(down, Some(PlatformInput::KeyDown(event)) if event.keystroke.key == "f8" && !event.is_held)
     );
     assert!(matches!(up, Some(PlatformInput::KeyUp(event)) if event.keystroke.key == "f8"));
+    Ok(())
+}
+
+#[test]
+fn browser_commands_arrive_as_keys_and_one_press_goes_back_once() -> anyhow::Result<()> {
+    let (answers, commands, unused, of_a_key, by_button, by_frame) =
+        with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let events = events.clone();
+                move |event| {
+                    let name = match &event {
+                        PlatformInput::KeyDown(event) => event.keystroke.key.to_string(),
+                        PlatformInput::MouseDown(event) => format!("{:?}", event.button),
+                        _ => String::new(),
+                    };
+                    // "forward" is a key this app does not use
+                    let propagate = name == "forward";
+                    if !name.is_empty() {
+                        events.borrow_mut().push(name);
+                    }
+                    DispatchEventResult {
+                        propagate,
+                        default_prevented: false,
+                    }
+                }
+            })));
+            let send = |message, wparam: usize, lparam: isize| {
+                // SAFETY: The HWND belongs to this UI thread and the messages carry only values.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
+            };
+            let command = |command: APPCOMMAND_ID, device: u32| {
+                let lparam = ((command.0 | device) << 16) as i32 as isize;
+                send(WM_APPCOMMAND, hwnd.0 as usize, lparam)
+            };
+            let answers = [
+                command(APPCOMMAND_BROWSER_BACKWARD, 0),
+                command(APPCOMMAND_BROWSER_BACKWARD, 0x8000),
+                command(APPCOMMAND_BROWSER_FORWARD, 0),
+            ];
+            command(APPCOMMAND_BROWSER_REFRESH, 0);
+            let commands = events.take();
+            let forward = LPARAM((APPCOMMAND_BROWSER_FORWARD.0 << 16) as isize);
+            let unused = inner.handle_msg(hwnd, WM_APPCOMMAND, WPARAM(0), forward);
+            events.take();
+
+            // Windows posts the command of a key on the keyboard just before the key itself.
+            let back = WPARAM(VK_BROWSER_BACK.0.into());
+            let mut waiting = MSG::default();
+            // SAFETY: The live HWND belongs to this thread and `waiting` is writable.
+            let (answer, waits) = unsafe {
+                PostMessageW(Some(hwnd), WM_KEYDOWN, back, LPARAM(1)).unwrap();
+                let answer = command(APPCOMMAND_BROWSER_BACKWARD, 0);
+                let waits =
+                    PeekMessageW(&mut waiting, Some(hwnd), WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+                (answer, waits.as_bool())
+            };
+            let of_a_key = (answer, waits, events.take());
+
+            let first_side_button = usize::from(XBUTTON1) << 16;
+            send(WM_XBUTTONDOWN, first_side_button, (80 << 16) | 64);
+            send(WM_XBUTTONUP, first_side_button, (80 << 16) | 64);
+            let by_button = events.take();
+
+            let on_the_frame = first_side_button | HTCAPTION as usize;
+            send(WM_NCXBUTTONDOWN, on_the_frame, 0);
+            send(WM_NCXBUTTONUP, on_the_frame, 0);
+            (
+                answers,
+                commands,
+                unused,
+                of_a_key,
+                by_button,
+                events.take(),
+            )
+        })?;
+    assert_eq!(commands, ["back", "back", "forward"]);
+    assert_eq!(answers, [1, 1, 0], "only a command the app used is taken");
+    assert_eq!(unused, None, "one it did not use goes on to DefWindowProc");
+    assert_eq!(of_a_key, (0, true, Vec::new()), "left to the waiting key");
+    assert_eq!(by_button, ["Navigate(Back)"]);
+    assert_eq!(by_frame, ["back"], "Windows makes the command itself there");
     Ok(())
 }
 
