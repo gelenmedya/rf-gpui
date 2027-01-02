@@ -179,6 +179,27 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Says that the window begins or ends being resized step by step.
+    pub(crate) fn set_resizing(&mut self, _resizing: bool) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.set_resizing(_resizing),
+            _ => {}
+        }
+    }
+
+    /// Makes the buffers as large as the window again; with `if_it_rests` only when the window has
+    /// not changed its size for a while. True when a frame has to be drawn into new ones.
+    pub(crate) fn fit_window(&mut self, _if_it_rests: bool) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => {
+                (!_if_it_rests || renderer.rests()) && renderer.fit_window()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
         match *self {
             #[cfg(feature = "d3d11")]

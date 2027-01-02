@@ -117,6 +117,10 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+    /// The window is being resized step by step, see [`Self::set_resizing`].
+    resizing: bool,
+    /// When the window last took another size.
+    resized_at: std::time::Instant,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -181,6 +185,8 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+    /// The size of the buffers, see [`D3D11Renderer::set_resizing`].
+    surface: (u32, u32),
 
     /// What the buffers above still hold of the frames before.
     partial: PartialRedraw,
@@ -432,6 +438,8 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            resizing: false,
+            resized_at: std::time::Instant::now(),
             skip_draws: false,
             commit_pending: false,
             retired: None,
@@ -516,6 +524,36 @@ impl D3D11Renderer {
                     .context("a part of the target cannot be cleared")?
                     .ClearView(target, clear_color, Some(&[area])),
                 None => device_context.ClearRenderTargetView(target, clear_color),
+            }
+            // The room past the window while it is resized: a window that grows shows it until its
+            // next frame, and an opaque one is cleared to white.
+            let (width, height) = (self.width as i32, self.height as i32);
+            let (surface_width, surface_height) =
+                (resources.surface.0 as i32, resources.surface.1 as i32);
+            if area.is_none()
+                && (width, height) != (surface_width, surface_height)
+                && let Some(context) = self
+                    .devices
+                    .as_ref()
+                    .and_then(|devices| devices.device_context1.as_ref())
+            {
+                let room = [
+                    RECT {
+                        left: width,
+                        top: 0,
+                        right: surface_width,
+                        bottom: surface_height,
+                    },
+                    RECT {
+                        left: 0,
+                        top: height,
+                        right: width,
+                        bottom: surface_height,
+                    },
+                ];
+                for part in room.iter().filter(|part| !is_empty(part)) {
+                    context.ClearView(target, &[0.; 4], Some(slice::from_ref(part)));
+                }
             }
             device_context.ClearDepthStencilView(
                 resources
@@ -1104,9 +1142,54 @@ impl D3D11Renderer {
         )
     }
 
-    /// The size of the swap chain, in device pixels.
+    /// The size of the swap chain, in device pixels: that of the window, or a little more while the
+    /// window is being resized.
     pub fn swap_chain_size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.resources
+            .as_ref()
+            .map_or((self.width, self.height), |resources| resources.surface)
+    }
+
+    /// Says that the window begins (or ends) being resized step by step.
+    ///
+    /// New buffers for every step cost `ResizeBuffers` and, more the larger the window is, the first
+    /// present of each. So meanwhile they have some room to spare and stay as long as the window fits
+    /// in (see [`surface_for`]); the window cuts off what reaches past it, and the room is left
+    /// transparent. [`Self::fit_window`] gives the room back.
+    pub fn set_resizing(&mut self, resizing: bool) {
+        self.resizing = resizing
+            && self.target.uses_direct_composition()
+            && self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| devices.clears_parts);
+    }
+
+    fn has_room_to_spare(&self) -> bool {
+        self.swap_chain_size() != (self.width, self.height)
+    }
+
+    /// Makes the buffers as large as the window again. Returns whether they were larger: a frame has
+    /// to be drawn into the new ones then.
+    pub fn fit_window(&mut self) -> bool {
+        if !self.has_room_to_spare() {
+            return false;
+        }
+        let resizing = std::mem::take(&mut self.resizing);
+        self.resize(gpui::size(
+            DevicePixels(self.width as i32),
+            DevicePixels(self.height as i32),
+        ));
+        self.resizing = resizing;
+        // The new buffers are empty: a frame of the same size is not skipped (see `hold`).
+        self.drawn_size = (0, 0);
+        true
+    }
+
+    /// Whether the window has kept its size for a while, although it is still being resized: the
+    /// edge is held, or the end was never told.
+    pub fn rests(&self) -> bool {
+        self.resized_at.elapsed() >= RESIZE_REST
     }
 
     /// Resizes the render target, requesting device recovery if the resize fails.
@@ -1123,19 +1206,28 @@ impl D3D11Renderer {
         // (two tall monitors, a window dragged larger) failed ResizeBuffers, and the rebuild with
         // the same size failed again and ended the app (rustyfiles #2394). Past the limit the
         // surface stays at the limit and the rest of the window is not drawn.
-        const MAX_SIDE: i32 = 16384;
-        let width = new_size.width.0.clamp(1, MAX_SIDE) as u32;
-        let height = new_size.height.0.clamp(1, MAX_SIDE) as u32;
-        if self.width == width && self.height == height {
+        let width = new_size.width.0.clamp(1, MAX_SIDE as i32) as u32;
+        let height = new_size.height.0.clamp(1, MAX_SIDE as i32) as u32;
+        if self.width == width
+            && self.height == height
+            && (self.resizing || !self.has_room_to_spare())
+        {
             return Ok(());
         }
         self.width = width;
         self.height = height;
+        self.resized_at = std::time::Instant::now();
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let surface = surface_for((width, height), resources.surface, self.resizing);
+        if surface == resources.surface {
+            resources.show_part(width, height);
+            return Ok(());
+        }
 
         // Clear the render target before resizing
-        let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
-        let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
 
@@ -1148,8 +1240,8 @@ impl D3D11Renderer {
                 swap_chain
                     .ResizeBuffers(
                         BUFFER_COUNT as u32,
-                        width,
-                        height,
+                        surface.0,
+                        surface.1,
                         RENDER_TARGET_FORMAT,
                         SWAP_CHAIN_FLAGS,
                     )
@@ -1157,7 +1249,8 @@ impl D3D11Renderer {
             }
         }
 
-        resources.recreate_resources(devices, width, height)?;
+        resources.recreate_resources(devices, surface.0, surface.1)?;
+        resources.show_part(width, height);
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
@@ -1502,8 +1595,16 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
+            surface: (width, height),
             partial: PartialRedraw::new(),
         })
+    }
+
+    /// Draws into the top left `width` x `height` pixels of the buffers from now on.
+    fn show_part(&mut self, width: u32, height: u32) {
+        self.viewport.Width = width as f32;
+        self.viewport.Height = height as f32;
+        self.partial.forget();
     }
 
     #[inline]
@@ -1525,6 +1626,7 @@ impl DirectXResources {
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
+        self.surface = (width, height);
         self.partial.forget();
         Ok(())
     }
@@ -2426,6 +2528,28 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 
 const BUFFER_COUNT: usize = 3;
 
+/// While a window is being resized its buffers are a multiple of this many pixels on a side.
+const RESIZE_ROOM: u32 = 256;
+
+/// After this long without another size the buffers fit the window again, also if the end of the
+/// resizing is never told.
+const RESIZE_REST: Duration = Duration::from_secs(1);
+
+/// The longest side of a Direct3D 11 surface.
+const MAX_SIDE: u32 = 16384;
+
+/// The size of the buffers for a window of this size, which has buffers of the size `surface` now.
+fn surface_for(window: (u32, u32), surface: (u32, u32), resizing: bool) -> (u32, u32) {
+    if !resizing {
+        return window;
+    }
+    if window.0 <= surface.0 && window.1 <= surface.1 {
+        return surface;
+    }
+    let roomy = |side: u32| side.next_multiple_of(RESIZE_ROOM).min(MAX_SIDE);
+    (roomy(window.0), roomy(window.1))
+}
+
 /// Every window swap chain is made, and resized, with a frame-latency waitable object (see
 /// `FrameLatency`).
 const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -2565,6 +2689,87 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::directx_devices::DirectXDevices;
+
+    #[test]
+    fn a_window_at_rest_has_buffers_of_its_own_size() {
+        assert_eq!(surface_for((1000, 700), (1, 1), false), (1000, 700));
+        // Also after a resize that left some room, and for a smaller window.
+        assert_eq!(surface_for((1000, 700), (1024, 768), false), (1000, 700));
+        assert_eq!(surface_for((1000, 700), (1000, 700), false), (1000, 700));
+    }
+
+    #[test]
+    fn buffers_are_kept_while_a_window_that_is_resized_fits_in() {
+        assert_eq!(surface_for((999, 650), (1000, 700), true), (1000, 700));
+        assert_eq!(surface_for((1000, 700), (1000, 700), true), (1000, 700));
+        assert_eq!(surface_for((1024, 768), (1024, 768), true), (1024, 768));
+    }
+
+    #[test]
+    fn a_window_that_outgrows_its_buffers_gets_some_room() {
+        // One side is enough.
+        assert_eq!(surface_for((1001, 700), (1000, 700), true), (1024, 768));
+        assert_eq!(surface_for((1025, 700), (1024, 768), true), (1280, 768));
+        assert_eq!(surface_for((3840, 2160), (1000, 700), true), (3840, 2304));
+    }
+
+    #[test]
+    fn a_pull_over_a_thousand_pixels_makes_few_buffers() {
+        let mut surface = (1000, 700);
+        let mut made = 0;
+        for step in 0..1000 {
+            let next = surface_for((1000 + step, 700 + step / 2), surface, true);
+            assert!(next.0 >= 1000 + step && next.1 >= 700 + step / 2);
+            made += (next != surface) as u32;
+            surface = next;
+        }
+        assert!(made < 10, "{made} times");
+    }
+
+    #[test]
+    fn buffers_never_pass_the_limit_of_direct3d() {
+        assert_eq!(
+            surface_for((MAX_SIDE, 16300), (16000, 16000), true),
+            (MAX_SIDE, MAX_SIDE)
+        );
+    }
+
+    /// An opaque window is cleared to white, but not the room past it, which would flash at the
+    /// edge of a window that grows.
+    #[test]
+    fn the_room_past_the_window_is_transparent() -> Result<()> {
+        let _state = crate::hybrid::TEST_STATE.lock();
+        let window = HiddenWindow::new()?;
+        let mut renderer = renderer_on(&window, &DirectXDevices::create(true)?)?;
+        let size = |width, height| gpui::size(DevicePixels(width), DevicePixels(height));
+        renderer.resize(size(200, 100));
+        renderer.set_resizing(true);
+        renderer.resize(size(300, 120));
+        assert_eq!(renderer.swap_chain_size(), (512, 256));
+        // Smaller again: what the larger window had there is gone too.
+        for (width, height) in [(300, 120), (280, 110)] {
+            renderer.resize(size(width, height));
+            renderer.render(&Scene::default(), [1.; 4])?;
+            let image = renderer.read_render_target(WindowBackgroundAppearance::Transparent)?;
+            let alpha = |x: i32, y: i32| image.as_bytes()[((y * 512 + x) * 4 + 3) as usize];
+            assert_eq!(alpha(0, 0), 255);
+            assert_eq!(alpha(width - 1, height - 1), 255);
+            assert_eq!(alpha(width, 0), 0);
+            assert_eq!(alpha(0, height), 0);
+            assert_eq!(alpha(511, 255), 0);
+        }
+        assert!(renderer.fit_window());
+        assert_eq!(renderer.swap_chain_size(), (280, 110));
+        assert!(!renderer.fit_window());
+        Ok(())
     }
 }
 

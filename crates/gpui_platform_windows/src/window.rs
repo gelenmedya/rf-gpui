@@ -3967,6 +3967,149 @@ mod tests {
 
     #[cfg(feature = "d3d11")]
     #[test]
+    fn the_buffers_stay_while_a_window_is_resized_and_fit_it_again_afterwards() -> anyhow::Result<()>
+    {
+        use gpui::{AppContext as _, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, RECT, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+                SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_TIMER,
+            },
+        };
+
+        // A real renderer: the window tests' own platform draws nothing and has no swap chain.
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let swap_chain_size = || match &*inner.state.renderer.borrow() {
+                    crate::graphics::GraphicsRenderer::D3D11(renderer) => {
+                        renderer.swap_chain_size()
+                    }
+                    _ => panic!("the test window has no Direct3D 11 renderer"),
+                };
+                // SAFETY: the test's HWND is live; every call is made on its own thread, and the
+                // messages are answered before they return.
+                let client_size = || {
+                    let mut client = RECT::default();
+                    unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+                    (client.right as u32, client.bottom as u32)
+                };
+                let resize = |width, height| unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                let send = |message| unsafe {
+                    SendMessageW(hwnd, message, Some(WPARAM(0)), Some(LPARAM(0)));
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd, super::SW_SHOWNA);
+                }
+                resize(700, 500)?;
+                anyhow::ensure!(swap_chain_size() == client_size(), "before");
+
+                send(WM_ENTERSIZEMOVE);
+                let first = swap_chain_size();
+                resize(660, 470)?;
+                anyhow::ensure!(swap_chain_size() == first, "a smaller window fits in");
+                resize(720, 520)?;
+                let roomy = swap_chain_size();
+                anyhow::ensure!(
+                    roomy.0 >= client_size().0 && roomy.1 >= client_size().1 && roomy != client_size(),
+                    "no room to spare: {roomy:?} for {:?}",
+                    client_size()
+                );
+                resize(725, 515)?;
+                anyhow::ensure!(swap_chain_size() == roomy, "new buffers for a small step");
+                send(WM_EXITSIZEMOVE);
+                anyhow::ensure!(
+                    swap_chain_size() == client_size(),
+                    "the buffers kept {:?}, the window is {:?}",
+                    swap_chain_size(),
+                    client_size()
+                );
+
+                // The end is never told: the timer of the loop notices that the window rests.
+                send(WM_ENTERSIZEMOVE);
+                resize(900, 600)?;
+                let timer = || unsafe {
+                    SendMessageW(hwnd, WM_TIMER, Some(WPARAM(1)), Some(LPARAM(0)));
+                };
+                timer();
+                anyhow::ensure!(swap_chain_size() != client_size(), "no room at the second pull");
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                timer();
+                anyhow::ensure!(swap_chain_size() == client_size(), "the room stayed");
+                send(WM_EXITSIZEMOVE);
+
+                // Without the two messages every size gets its own buffers, as ever.
+                resize(640, 480)?;
+                anyhow::ensure!(swap_chain_size() == client_size(), "after");
+
+                // Closed in the middle of it: the window lives on until it is destroyed, with the
+                // picture it has, and is given no new buffers.
+                let closing = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let hwnd = closing.update(cx, |_, window, _| window_hwnd(window))?;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let swap_chain_size = || match &*inner.state.renderer.borrow() {
+                    crate::graphics::GraphicsRenderer::D3D11(renderer) => {
+                        renderer.swap_chain_size()
+                    }
+                    _ => panic!("the test window has no Direct3D 11 renderer"),
+                };
+                // SAFETY: as above, for the second window.
+                unsafe {
+                    SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        3001,
+                        1501,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                }
+                let roomy = swap_chain_size();
+                let mut client = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut client) }?;
+                anyhow::ensure!(
+                    roomy != (client.right as u32, client.bottom as u32),
+                    "no room in the second window: {roomy:?}"
+                );
+                closing.update(cx, |_, window, _| window.remove_window())?;
+                anyhow::ensure!(inner.state.callbacks.is_closed(), "not closed");
+                unsafe {
+                    SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+                anyhow::ensure!(swap_chain_size() == roomy, "new buffers for a closed window");
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
     fn a_window_restored_from_minimized_at_another_size_resizes_its_swap_chain()
     -> anyhow::Result<()> {
         use gpui::WindowBounds;

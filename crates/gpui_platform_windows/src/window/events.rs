@@ -182,8 +182,17 @@ impl WindowsWindowInner {
             WM_SIZE => self.handle_size_msg(wparam),
             WM_GPUI_REPLAY_BOUNDS => self.handle_replay_bounds(),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(handle, lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE => {
+                self.state.renderer.borrow_mut().set_resizing(true);
+                self.handle_size_move_loop(handle)
+            }
+            WM_EXITSIZEMOVE => {
+                self.state.renderer.borrow_mut().set_resizing(false);
+                self.fit_buffers(false);
+                self.handle_size_move_loop_exit(handle)
+            }
+            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+            WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
@@ -376,6 +385,19 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    /// Gives back the room the buffers got while the window was resized, and has the frame drawn
+    /// into the new ones. Not in a window that was closed in the middle of it: nothing would be
+    /// drawn into them any more, and they would show empty until the window is hidden.
+    fn fit_buffers(&self, if_it_rests: bool) {
+        if self.state.callbacks.is_closed() {
+            return;
+        }
+        if self.state.renderer.borrow_mut().fit_window(if_it_rests) {
+            self.state.force_render_pending.set(true);
+            self.request_vsync_frame();
+        }
+    }
+
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
         unsafe {
             let ret = SetTimer(
@@ -406,6 +428,7 @@ impl WindowsWindowInner {
             if let Some(platform) = self.resources.platform.upgrade() {
                 platform.drain_during_resize();
             }
+            self.fit_buffers(true);
             self.handle_paint_msg(handle)
         } else {
             None
